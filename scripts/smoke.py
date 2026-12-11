@@ -126,6 +126,13 @@ def main():
             psn_mcp = json.loads(psn_rpc['result']['content'][0]['text'])
             psn_cli = cli('psn','offers')
             assert psn_cli == psn_mcp and len(psn_cli['offers']) == 8 and not psn_cli['history']
+            prefs = cli('psn','preferences','--categories','monthly,free_to_play','--exclude','psn-demo-2')
+            assert not prefs['history'] and not prefs['checklists'] and prefs['open_request'] is None
+            prefs_rpc = rpc({'jsonrpc':'2.0','id':60,'method':'tools/call','params':{'name':'psn_preferences','arguments':{'categories':['monthly','free_to_play'],'excluded_offers':['psn-demo-2']}}})
+            assert json.loads(prefs_rpc['result']['content'][0]['text']) == prefs
+            matching_rpc = rpc({'jsonrpc':'2.0','id':61,'method':'tools/call','params':{'name':'psn_matching','arguments':{}}})
+            assert json.loads(matching_rpc['result']['content'][0]['text']) == cli('psn','matching')
+            assert cli('psn','matching')['offer_ids'] == ['psn-demo-0']
             planned_psn = cli('psn','plan','--offers','psn-demo-0')
             checklist = planned_psn['checklists'][-1]
             opened_psn = cli('psn','open',checklist['id'],'psn-demo-0')

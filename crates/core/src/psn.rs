@@ -1,5 +1,8 @@
 //! Public catalog discovery and human-operated PlayStation checklists.
 //! This module never authenticates HTTP requests or submits a claim/checkout.
+pub mod catalog;
+pub mod claims;
+pub mod preferences;
 use crate::{model::now, privacy::safe_text, store::Store};
 use anyhow::{Result, anyhow, bail};
 use reqwest::{Client, Url};
@@ -70,6 +73,8 @@ pub struct Config {
     pub region: String,
     pub notifications: bool,
     pub next_refresh: Option<i64>,
+    #[serde(default)]
+    pub claim_preferences: preferences::Preferences,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Source {
@@ -117,12 +122,14 @@ pub enum RecordedBy {
     #[default]
     UserConfirmed,
     AssistantObserved,
+    AppObserved,
 }
 impl RecordedBy {
     pub fn label(self) -> &'static str {
         match self {
             Self::UserConfirmed => "User-confirmed",
             Self::AssistantObserved => "Assistant-observed",
+            Self::AppObserved => "App-observed",
         }
     }
 }
@@ -155,6 +162,8 @@ pub struct OpenRequest {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct State {
+    #[serde(default)]
+    pub claim_run: claims::Run,
     pub config: Config,
     pub offers: Vec<Offer>,
     pub checklists: Vec<Checklist>,
@@ -166,6 +175,15 @@ pub struct State {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
+    ClaimBatch {
+        command: claims::Command,
+    },
+    ImportCatalog {
+        page: catalog::Page,
+    },
+    SetClaimPreferences {
+        preferences: preferences::Preferences,
+    },
     Track {
         url: String,
         title: String,
@@ -223,6 +241,7 @@ impl State {
     pub fn load(store: &Store, demo: bool) -> Result<Self> {
         store.db.execute_batch("CREATE TABLE IF NOT EXISTS psn_offers(id TEXT PRIMARY KEY,metadata TEXT NOT NULL); CREATE TABLE IF NOT EXISTS psn_checklists(id TEXT PRIMARY KEY,metadata TEXT NOT NULL); CREATE TABLE IF NOT EXISTS psn_history(id TEXT PRIMARY KEY,metadata TEXT NOT NULL);")?;
         let mut state = Self {
+            claim_run: claims::Run::load(store)?,
             config: store
                 .get_setting("psn-config")?
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -263,6 +282,7 @@ impl State {
     }
     pub fn public(&self) -> Self {
         let mut s = self.clone();
+        s.claim_run.account_hash = None;
         if s.open_request
             .as_ref()
             .is_some_and(|r| now() - r.requested_at > 1800)
@@ -278,6 +298,21 @@ impl State {
         demo: bool,
     ) -> Result<Option<Value>> {
         match command {
+            Command::ClaimBatch { command } => return self.handle_claims(store, command),
+            Command::ImportCatalog { page } => {
+                let url = catalog::packs_url(&self.config.region, page.page);
+                let has_next = page.has_next;
+                self.import_catalog(store, page)?;
+                return Ok(Some(
+                    json!({"psn_catalog_imported":url,"has_next":has_next}),
+                ));
+            }
+            Command::SetClaimPreferences { preferences } => {
+                validate_region(&self.config.region)?;
+                preferences.validate(self)?;
+                self.config.claim_preferences = preferences;
+                self.save_config(store)?;
+            }
             Command::Track {
                 url,
                 title,
@@ -313,6 +348,7 @@ impl State {
                 self.config.region = region;
                 self.config.notifications = notifications;
                 if changed {
+                    self.config.claim_preferences.excluded_offers.clear();
                     self.config.next_refresh = store
                         .get_setting("psn-cooldown-until")?
                         .and_then(|s| s.parse::<i64>().ok())
@@ -425,11 +461,11 @@ impl State {
                     let (outcome, signal) = match observation.outcome {
                         ObservedOutcome::Claimed => (
                             Confirmation::Claimed,
-                            "reported a free claim followed by Download from Library",
+                            "reported a free claim followed by Owned, In library or Download from Library",
                         ),
                         ObservedOutcome::AlreadyInLibrary => (
                             Confirmation::AlreadyOwned,
-                            "reported In library or Download from Library before any claim",
+                            "reported Owned, In library or Download from Library before any claim",
                         ),
                     };
                     records.push(ClaimRecord {
@@ -491,9 +527,15 @@ impl State {
             }
             Command::Close { request_id } => {
                 self.request(&request_id)?;
+                if self.claim_run.active() {
+                    self.handle_claims(store, claims::Command::Pause)?;
+                }
                 self.open_request = None;
             }
             Command::ForgetSession => {
+                if self.claim_run.active() {
+                    self.handle_claims(store, claims::Command::Pause)?;
+                }
                 store.forget(&session_key(&self.config.region))?;
                 self.open_request = None;
             }

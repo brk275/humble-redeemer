@@ -1,6 +1,12 @@
 # Verification status
 
-## Local automated evidence
+## Version 1.0 verification scope
+
+Use the [native build matrix](https://github.com/brk275/humble-redeemer/actions/workflows/ci.yml) for the exact commit and platform. The packaged tests run offline with synthetic data. They exercise worker startup, CLI and MCP interoperability, embedded login, manual PSN browsing and an isolated single-item checkout. A missing verification endpoint now reports an unavailable provider without treating a 404 as proof of sign-out. Provider sessions can still expire.
+
+Live service evidence below comes from earlier builds. No new live activation or Sony checkout is implied by a 1.0 package test. The reviewed PSN batch feature is experimental. A successful catalog read does not guarantee account eligibility. An uncertain submission requires checking the exact product on Sony before another attempt.
+
+## Earlier local automated evidence
 
 On macOS Apple Silicon, the complete Cargo workspace passes formatting, Clippy with warnings denied, and the unit/integration suite. Local synthetic WebDriver fixtures exercise verified/failed authentication, service origin restrictions, partial responses, exact ownership IDs, duplicate keys, expired/exhausted supply, distinct Steam codes, activation cooldown deadlines, cancellation, changed approval scope, interrupted Choice claims and ambiguous activation outcomes. Encryption, history preservation and secret-free snapshots are also tested.
 
@@ -24,7 +30,7 @@ A separately reviewed local Choice batch completed real Humble key reveals and S
 
 Version 0.1.2 has locally restored both real account connections after a complete macOS app and worker restart, without another service login. A fresh real Steam sign-in closed the embedded panel automatically; its encrypted renewal cookie was also restored after a full restart. The Steam verifier accepts the current store page's account number only when it matches the complete SteamID64 in the session; the older page format remains covered. Silent renewal has been tested with synthetic HTTPS fixtures and has not been forced against a real account. Desktop MCP registration and the official-SDK protocol are verified; reloading the particular desktop client remains a separate check.
 
-Publisher signing and Apple notarization are not supplied in this prerelease. Service endpoints are unofficial and can change. Unexpected security challenges and ambiguous requests require user action; the application does not bypass them.
+Publisher signing and Apple notarization are not supplied in this release. Service endpoints are unofficial and can change. Unexpected security challenges and ambiguous requests require user action; the application does not bypass them.
 
 ## PlayStation 0.2.0 acceptance
 

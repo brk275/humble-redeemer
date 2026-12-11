@@ -675,6 +675,12 @@ impl Browser {
         {
             response = self.fetch(path, None).await?;
         }
+        if matches!(response.status, 404 | 410) {
+            bail!(
+                "The provider's verification page is unavailable (HTTP {}). Your saved session was kept. Check for app updates if this continues.",
+                response.status
+            );
+        }
         if response.status == 429 || response.status >= 500 || response.status == 0 {
             bail!(
                 "Session verification is temporarily unavailable. The saved sign-in was kept; retry later."
@@ -926,6 +932,20 @@ mod wire_tests {
     fn driver_must_match_browser_build() {
         assert!(matching_build("140.0.7339.82", "140.0.7339"));
         assert!(!matching_build("139.0.7258.10", "140.0.7339"));
+    }
+    #[tokio::test]
+    async fn missing_endpoint_is_not_a_sign_out() {
+        for provider in [Provider::Steam, Provider::Humble] {
+            let fixture = Fixture::service(provider, json!({"status":404,"body":null})).await;
+            let err = fixture
+                .browser
+                .as_ref()
+                .unwrap()
+                .authenticated()
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("HTTP 404"));
+        }
     }
     #[tokio::test]
     async fn auth_rejects_login_redirect_and_malformed_humble_response() {

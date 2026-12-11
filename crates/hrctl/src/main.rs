@@ -82,6 +82,15 @@ enum Action {
 }
 #[derive(Subcommand)]
 enum PsnAction {
+    /// Save category preferences and per-offer exclusions; does not claim anything.
+    Preferences {
+        #[arg(long, value_delimiter = ',', required = true)]
+        categories: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        exclude: Vec<String>,
+    },
+    /// Preview matching unrecorded offers without opening a page or claiming.
+    Matching,
     Track {
         #[arg(long)]
         url: String,
@@ -163,7 +172,21 @@ async fn run(args: Args) -> anyhow::Result<()> {
                     category: serde_json::from_value(json!(category))?,
                 },
             },
-            PsnAction::Offers | PsnAction::Report => Command::Snapshot,
+            PsnAction::Offers | PsnAction::Report | PsnAction::Matching => Command::Snapshot,
+            PsnAction::Preferences {
+                categories,
+                exclude,
+            } => Command::Psn {
+                command: humble_redeemer_core::psn::Command::SetClaimPreferences {
+                    preferences: humble_redeemer_core::psn::preferences::Preferences {
+                        categories: categories
+                            .iter()
+                            .map(|c| serde_json::from_value(json!(c)))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        excluded_offers: exclude.clone(),
+                    },
+                },
+            },
             PsnAction::Refresh => Command::Psn {
                 command: humble_redeemer_core::psn::Command::Refresh,
             },
@@ -279,6 +302,13 @@ async fn run(args: Args) -> anyhow::Result<()> {
     };
     let mut value = ipc::request(args.demo, command).await?;
     match args.command {
+        Action::Psn {
+            command: PsnAction::Matching,
+        } => {
+            let state: humble_redeemer_core::psn::State =
+                serde_json::from_value(value["psn"].clone())?;
+            value = json!({"offer_ids":state.matching_offer_ids(),"preferences":state.config.claim_preferences});
+        }
         Action::Psn { .. } => value = value["psn"].clone(),
         Action::Library {
             search,

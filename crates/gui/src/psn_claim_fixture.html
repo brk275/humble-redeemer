@@ -1,0 +1,8 @@
+<!doctype html><html><body style="font:20px system-ui;padding:24px">
+<h1>Synthetic PlayStation claim page</h1><p>No account or network purchase is involved.</p>
+<label>Fixture input <input aria-label="Fixture input"></label>
+<a href="?entry=psn_profile" aria-label="Synthetic account">Synthetic account</a>
+<div data-qa="mfeCtaMain"><span data-qa="mfeCtaMain#offer0#finalPrice">$0.00</span>
+<button data-qa="mfeCtaMain#cta#action" onclick="const f=document.createElement('iframe');f.src=location.href.replace(/\/claim.*$/,'/checkout');f.style='width:90%;height:400px';document.body.appendChild(f);this.disabled=true">Add to Cart</button></div>
+<script>addEventListener('message',e=>{if(e.data==='synthetic-checkout-complete'){document.querySelector('[data-qa="mfeCtaMain"]').textContent='Owned';document.querySelector('iframe')?.remove();}});</script>
+</body></html>

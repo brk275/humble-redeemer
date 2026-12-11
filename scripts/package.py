@@ -90,7 +90,10 @@ def main():
             'WriteUninstaller "$INSTDIR\\Uninstall.exe"', 'SectionEnd', 'Section "Uninstall"',
             'ExecWait \'"$INSTDIR\\hrctl.exe" quit --pause\'',
             'Delete "$DESKTOP\\Humble Redeemer.lnk"', 'RMDir /r "$SMPROGRAMS\\Humble Redeemer"',
-            'RMDir /r "$INSTDIR"', 'SectionEnd',
+            # Delete only files shipped by this installer, even for custom directories.
+            *[f'Delete "$INSTDIR\\{f.relative_to(staging)}"' for f in staging.rglob('*') if f.is_file()],
+            *[f'RMDir "$INSTDIR\\{f.relative_to(staging)}"' for f in sorted(staging.rglob('*'), reverse=True) if f.is_dir()],
+            'Delete "$INSTDIR\\Uninstall.exe"', 'RMDir "$INSTDIR"', 'SectionEnd',
         ]
         nsi.write_text("\n".join(lines), encoding="utf-8")
         if not args.skip_installers:

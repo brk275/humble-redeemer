@@ -2,11 +2,11 @@
 
 A native Rust desktop app for managing Humble Bundle keys and activating them on Steam. Unofficial, independently implemented, local-first, and free of telemetry.
 
-**Prerelease software.** Browser sign-in and store endpoints can change. Review each batch before approving it. This utility does not purchase games, pay subscriptions early, activate promotional memberships, or operate a wallet.
+**Free and open source under MIT.** Browser sign-in and store endpoints can change. Review each batch before approving it. This utility does not purchase games, pay subscriptions early, activate promotional memberships, or operate a wallet.
 
 ## Features
 
-- PlayStation free-content inbox, regional filters, user-operated official-page checklists, encrypted browser sessions, local claim history and optional deadline reminders. [PSN guide and coverage limits](docs/PSN.md).
+- PlayStation free-content inbox, regional filters, reviewed native free-claim batches and official-page checklists, encrypted browser sessions, local claim history and optional deadline reminders. [PSN guide and coverage limits](docs/PSN.md).
 - Native egui/eframe interface: connections, searchable library, Humble Choice, batch review, background queue, results and settings.
 - Official provider sign-in inside a private native WebView; typing/paste stay in the app. Verified sessions run windowless afterward and restore on restart.
 - Encrypted private session and key storage backed by the operating system's credential store; session-only fallback.
@@ -20,11 +20,20 @@ A native Rust desktop app for managing Humble Bundle keys and activating them on
 
 ## Install
 
-Download your platform's installer from [GitHub Releases](https://github.com/brk275/humble-redeemer/releases). Initial packages are **unsigned by a publisher**; macOS bundles have an ad-hoc signature, not Apple notarization. A signature or release download alone is not proof of live account testing. See [verification status](docs/VERIFICATION.md).
+Download your platform's installer from [GitHub Releases](https://github.com/brk275/humble-redeemer/releases). Packages are **unsigned by a publisher**; macOS bundles have an ad-hoc signature, not Apple notarization. A signature or release download alone is not proof of live account testing. See [verification status](docs/VERIFICATION.md).
 
 Targets: macOS Apple Silicon and Intel, Windows x64, Linux x64 (Ubuntu 22.04 baseline). Linux needs an X11/XWayland desktop session, WebKitGTK 4.1, GTK 3, OpenGL, D-Bus, libxkbcommon-x11 and a Secret Service provider for persistent secrets. Windows needs the Microsoft WebView2 Runtime (normally included with Edge). File dialogs use the desktop portal. Keep `hrctl` beside the GUI executable.
 
 The default embedded sign-in needs no separate Chrome/Firefox window or browser driver. An explicit CLI compatibility option (`hrctl connect humble --browser chrome`) retains the verified WebDriver adapter. **Python, Node and Selenium's Python package are not runtime dependencies**.
+
+### First launch and upgrades
+
+- **macOS** · Choose arm64 for Apple Silicon or x64 for Intel. Open the DMG and drag the app into Applications. The app may ask for Keychain access when opening the encrypted vault.
+- **Windows** · Run the x64 installer for your user account. Launch Humble Redeemer from Start.
+- **Linux** · Install the DEB on compatible Debian-based systems or make the AppImage executable and launch it. See the desktop dependencies above.
+- **Updating** · Use **Quit and pause** before replacing an earlier build. Keep your private application data in place. Reopen the app and check the queue before resuming. A new unsigned build may prompt for vault access again.
+
+Try the isolated demo from a terminal with `humble-redeemer --demo`. It uses synthetic games and needs no account.
 
 ## Use
 
@@ -42,7 +51,7 @@ The legacy Python tool must finish or be paused before starting a Rust redemptio
 
 ## PlayStation
 
-Open **PlayStation**, choose your Sony account’s store locale, and refresh public offers. Each offer has an **Open claim page** action; multi-item checklists are optional. You can complete a claim yourself, or explicitly ask an assistant to help in a signed-in browser. Local history distinguishes **User-confirmed** and **Assistant-observed** results; neither is independently verified ownership. All free-content categories can be tracked, with manual official links for missing offers. Discovery is incomplete when public Store pages expose only a JavaScript shell; coverage gaps and Unknown fields are shown explicitly. No unattended PSN account bot, automatic purchase, or subscription enrollment is included. See [PSN setup, browser fallback, privacy and assistant commands](docs/PSN.md).
+Open **PlayStation**, choose your Sony account’s store locale, and refresh public offers. Each offer has an **Open claim page** action; multi-item checklists are optional. You can complete a claim yourself, or explicitly ask an assistant to help in a signed-in browser. Local history distinguishes **User-confirmed**, **Assistant-observed** and **App-observed** results; none establishes independently verified ownership. All free-content categories can be tracked, with manual official links for missing offers. Discovery is incomplete when public Store pages expose only a JavaScript shell; coverage gaps and Unknown fields are shown explicitly. Use **Read all Plus packs in app** for rendered pack discovery and **Review selected free-claim batch** for an experimental, once-approved native batch. The app requires exact zero-cost offers, skips owned/paid items and pauses on uncertain results. No standing auto-claim opt-in or subscription enrollment is included. See [PSN setup, browser fallback, privacy and assistant commands](docs/PSN.md).
 
 ## CLI
 

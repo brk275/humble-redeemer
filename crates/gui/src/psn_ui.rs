@@ -2,6 +2,7 @@ use super::*;
 use humble_redeemer_core::psn::{self, Category, Confirmation, OpenRequest};
 #[derive(Default)]
 pub struct UiState {
+    pub policy: psn::preferences::Preferences,
     pub region: String,
     pub notifications: bool,
     pub settings_loaded: bool,
@@ -18,23 +19,204 @@ pub struct UiState {
     pub rect: Option<egui::Rect>,
     pub browser_error: String,
     pub fixture: bool,
+    pub batch_fixture: bool,
     pub track_title: String,
     pub track_url: String,
     pub track_category: Option<Category>,
+    pub catalog: bool,
+    pub catalog_seen: HashSet<String>,
+    pub catalog_next: bool,
+    pub catalog_candidate: Option<String>,
+    pub catalog_pending: bool,
+    pub catalog_failed: bool,
+    pub review_claims: bool,
+}
+fn claim_progress(ui: &mut egui::Ui, run: &psn::claims::Run) {
+    use psn::claims::Phase;
+    if !run.items.is_empty() {
+        let count = |phase| run.items.iter().filter(|item| item.phase == phase).count();
+        let (claimed, owned, skipped) = (
+            count(Phase::Claimed),
+            count(Phase::Owned),
+            count(Phase::Skipped),
+        );
+        let done = claimed + owned + skipped;
+        let total = run.items.len();
+        ui.add(egui::ProgressBar::new(done as f32/total as f32).text(format!("{done} of {total} reviewed · {claimed} claimed · {owned} already owned · {skipped} skipped")));
+    }
+    ui.label(&run.message);
+    if run.paused && run.needs_reconciliation() {
+        ui.colored_label(Color32::from_rgb(242,193,114),"Submission unconfirmed. Check this exact item in your PlayStation library before reviewing another batch. It will not be retried automatically.");
+    }
 }
 impl App {
+    pub fn poll_psn_bridge(&mut self) {
+        let Some(state) = self.snapshot.as_ref().map(|s| s.psn.clone()) else {
+            return;
+        };
+        if state.claim_run.active()
+            && state
+                .open_request
+                .as_ref()
+                .is_some_and(|r| humble_redeemer_core::model::now() - r.requested_at > 120)
+        {
+            self.psn.browser_error="Sony did not provide a verifiable result within two minutes. Inspect its page before retrying.".into();
+            self.dispatch(
+                Command::Psn {
+                    command: psn::Command::ClaimBatch {
+                        command: psn::claims::Command::Pause,
+                    },
+                },
+                "Pausing the unresolved PSN page…",
+            );
+            return;
+        }
+        if !self.psn.catalog
+            && let Some(view) = self.psn.view.as_mut()
+        {
+            match state.open_request.as_ref() {
+                Some(request) if request.id != view.request.id => {
+                    if view.navigate(request.clone()).is_ok() {
+                        self.psn.request = Some(request.clone());
+                        self.psn.last_request = Some(request.id.clone());
+                    }
+                }
+                None if !state.claim_run.items.is_empty()
+                    && !state.claim_run.active()
+                    && !state.claim_run.paused =>
+                {
+                    self.psn.view = None;
+                    self.psn.request = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(view) = self.psn.view.as_mut() else {
+            return;
+        };
+        if self.psn.catalog_next {
+            let _ = view.bridge("next", "");
+            self.psn.catalog_next = false;
+        }
+        let Some(event) = view.poll(self.psn.catalog, state.claim_run.active()) else {
+            return;
+        };
+        if self.psn.catalog {
+            if self.psn.catalog_failed {
+                return;
+            }
+            if let Some(value) = event.get("catalog")
+                && let Ok(page) = serde_json::from_value::<psn::catalog::Page>(value.clone())
+                && !self
+                    .psn
+                    .catalog_seen
+                    .contains(&psn::catalog::packs_url(&state.config.region, page.page))
+            {
+                let candidate = value.to_string();
+                if self.psn.catalog_candidate.as_ref() != Some(&candidate) {
+                    self.psn.catalog_candidate = Some(candidate);
+                    return;
+                }
+                self.psn.catalog_pending = true;
+                self.dispatch(
+                    Command::Psn {
+                        command: psn::Command::ImportCatalog { page },
+                    },
+                    "Importing rendered Plus packs…",
+                );
+            }
+            return;
+        }
+        if !state.claim_run.active() {
+            return;
+        }
+        let Some(mut value) = event.get("reading").cloned() else {
+            return;
+        };
+        let label = value
+            .as_object_mut()
+            .and_then(|o| o.remove("account_label"))
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        value["account_hash"] = serde_json::json!(psn::claims::account_hash(&label));
+        let Ok(reading) = serde_json::from_value::<psn::claims::Reading>(value) else {
+            return;
+        };
+        if reading.signal == psn::claims::Signal::Loading {
+            return;
+        }
+        let request_id = view.request.id.clone();
+        let cookies = view.cookies().ok();
+        let (tx, rx) = mpsc::channel();
+        let demo = self.demo;
+        std::thread::spawn(move || {
+            let result = (|| {
+                if let Some(cookies) = cookies {
+                    ipc::blocking_request(
+                        demo,
+                        Command::Psn {
+                            command: psn::Command::SaveBrowserSession {
+                                request_id: request_id.clone(),
+                                cookies,
+                            },
+                        },
+                    )?;
+                }
+                ipc::blocking_request(
+                    demo,
+                    Command::Psn {
+                        command: psn::Command::ClaimBatch {
+                            command: psn::claims::Command::Inspect {
+                                request_id,
+                                reading,
+                            },
+                        },
+                    },
+                )
+            })()
+            .map_err(|e: anyhow::Error| safe_text(&e.to_string()));
+            let _ = tx.send(result);
+        });
+        self.rx = Some(rx);
+        self.busy = "Checking the reviewed PSN batch…".into();
+    }
     pub fn psn_page(&mut self, ui: &mut egui::Ui) {
         let Some(state) = self.snapshot.as_ref().map(|s| s.psn.clone()) else {
             ui.spinner();
             return;
         };
-        ui.label(RichText::new("Discover public offers. Complete claims on Sony’s official page, then confirm here.").color(MUTED));
+        ui.label(
+            RichText::new(
+                "Discover offers, review a free-claim batch, or open individual official pages.",
+            )
+            .color(MUTED),
+        );
         if !self.psn.settings_loaded {
+            self.psn.policy = state.config.claim_preferences.clone();
             self.psn.region = state.config.region.clone();
             self.psn.notifications = state.config.notifications;
             self.psn.settings_loaded = true;
         }
         if let Some(request) = self.psn.request.clone() {
+            if self.psn.catalog {
+                ui.label("Reading rendered public Plus pack pages. Prices are discovery information, not ownership proof.");
+                ui.label(format!(
+                    "{} catalog pages read",
+                    self.psn.catalog_seen.len()
+                ));
+                if ui.button("Close catalog").clicked() {
+                    self.psn.view = None;
+                    self.psn.request = None;
+                    self.psn.catalog = false;
+                }
+                if self.psn.view.is_some() {
+                    let rect = ui.available_rect_before_wrap();
+                    self.psn.rect = Some(rect.shrink(4.));
+                    ui.allocate_rect(rect, egui::Sense::hover());
+                }
+                return;
+            }
             let title = state
                 .offers
                 .iter()
@@ -43,7 +225,42 @@ impl App {
                 .unwrap_or("PlayStation offer");
             ui.add_space(8.);
             ui.label(RichText::new(title).strong());
-            ui.label("You control this page. Check the exact edition, requirements and a zero-cost checkout. The app never clicks Add to Library or subscribes for you.");
+            if state.claim_run.active() {
+                ui.label("Approved free-claim batch: the app checks ownership and exact zero-cost offers. Sign-in, security checks and checkout errors pause the batch.");
+                if ui
+                    .add_enabled(self.rx.is_none(), egui::Button::new("Pause free claims"))
+                    .clicked()
+                {
+                    self.dispatch(
+                        Command::Psn {
+                            command: psn::Command::ClaimBatch {
+                                command: psn::claims::Command::Pause,
+                            },
+                        },
+                        "Pausing PSN claims…",
+                    );
+                }
+            } else {
+                ui.label("You control this official page. Check the exact edition and final price before claiming.");
+            }
+            claim_progress(ui, &state.claim_run);
+            if state.claim_run.can_resume()
+                && ui
+                    .add_enabled(
+                        self.rx.is_none(),
+                        egui::Button::new("Resume reviewed free-claim batch"),
+                    )
+                    .clicked()
+            {
+                self.dispatch(
+                    Command::Psn {
+                        command: psn::Command::ClaimBatch {
+                            command: psn::claims::Command::Resume,
+                        },
+                    },
+                    "Checking whether the reviewed PSN batch can resume…",
+                );
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(!self.demo, egui::Button::new("Open in normal browser"))
@@ -60,22 +277,24 @@ impl App {
             if !self.psn.browser_error.is_empty() {
                 ui.colored_label(Color32::from_rgb(242, 193, 114), &self.psn.browser_error);
             }
-            ui.label("After checking PlayStation’s result, record a user-confirmed outcome:");
-            ui.horizontal_wrapped(|ui| {
-                for outcome in [
-                    Confirmation::Claimed,
-                    Confirmation::AlreadyOwned,
-                    Confirmation::Skipped,
-                    Confirmation::CouldNotClaim,
-                ] {
-                    if ui
-                        .add_enabled(self.rx.is_none(), egui::Button::new(outcome.label()))
-                        .clicked()
-                    {
-                        self.finish_psn(Some(outcome));
+            if !state.claim_run.active() {
+                ui.label("After checking PlayStation’s result, record a user-confirmed outcome:");
+                ui.horizontal_wrapped(|ui| {
+                    for outcome in [
+                        Confirmation::Claimed,
+                        Confirmation::AlreadyOwned,
+                        Confirmation::Skipped,
+                        Confirmation::CouldNotClaim,
+                    ] {
+                        if ui
+                            .add_enabled(self.rx.is_none(), egui::Button::new(outcome.label()))
+                            .clicked()
+                        {
+                            self.finish_psn(Some(outcome));
+                        }
                     }
-                }
-            });
+                });
+            }
             if self.psn.view.is_some() {
                 let rect = ui.available_rect_before_wrap();
                 self.psn.rect = Some(rect.shrink(4.));
@@ -96,6 +315,71 @@ impl App {
         if state.config.region.is_empty() {
             ui.label("Set your store locale to begin. No PSN sign-in is required to browse public offers.");
             return;
+        }
+        self.psn_category_preferences(ui, &state);
+        if !state.claim_run.message.is_empty() {
+            claim_progress(ui, &state.claim_run);
+            if state.claim_run.can_resume()
+                && ui
+                    .add_enabled(
+                        self.rx.is_none(),
+                        egui::Button::new("Resume reviewed free-claim batch"),
+                    )
+                    .clicked()
+            {
+                self.dispatch(
+                    Command::Psn {
+                        command: psn::Command::ClaimBatch {
+                            command: psn::claims::Command::Resume,
+                        },
+                    },
+                    "Checking whether the reviewed PSN batch can resume…",
+                );
+            }
+        }
+        if ui
+            .add_enabled(
+                self.rx.is_none(),
+                egui::Button::new("Read all Plus packs in app"),
+            )
+            .clicked()
+        {
+            self.psn.catalog = true;
+            self.psn.catalog_seen.clear();
+            self.psn.catalog_candidate = None;
+            self.psn.catalog_failed = false;
+            self.psn.catalog_next = false;
+            self.psn.pending = Some((
+                OpenRequest {
+                    id: "public-catalog".into(),
+                    checklist_id: String::new(),
+                    offer_id: String::new(),
+                    url: psn::catalog::packs_url(&state.config.region, 1),
+                    requested_at: humble_redeemer_core::model::now(),
+                },
+                vec![],
+            ));
+        }
+        if ui
+            .add_enabled(
+                self.rx.is_none() && !self.psn.selected.is_empty(),
+                egui::Button::new("Review selected free-claim batch"),
+            )
+            .clicked()
+        {
+            self.psn.review_claims = true;
+        }
+        if self.psn.review_claims {
+            ui.group(|ui|{
+                ui.label(RichText::new(format!("{} offers · {}",self.psn.selected.len(),state.config.region)).strong());
+                ui.label("Approve these items for this batch only. The app will claim only current $0 offers, skip paid/owned/unavailable items, and stop on an uncertain result. Sony may restrict automated account activity.");
+                egui::ScrollArea::vertical().id_salt("psn-batch-review").max_height(150.).show(ui,|ui|for o in state.offers.iter().filter(|o|self.psn.selected.contains(&o.id)){ui.label(format!("{} · {} · {}",o.title,o.platforms.join(" / "),o.price.as_deref().unwrap_or("Price unknown")));});
+                if ui.add_enabled(self.rx.is_none()&&!self.psn.selected.is_empty(),egui::Button::new("Approve and start free claims")).clicked(){
+                    let offer_ids=self.psn.selected.iter().cloned().collect();self.psn.review_claims=false;
+                    self.dispatch(Command::Psn{command:psn::Command::ClaimBatch{command:psn::claims::Command::Start{offer_ids}}},"Starting reviewed PSN batch…");
+                }
+                if ui.button("Back to selection").clicked(){self.psn.review_claims=false;}
+            });
         }
         let gaps = state.sources.iter().filter(|s| s.issue.is_some()).count();
         if gaps > 0 {
@@ -250,6 +534,12 @@ impl App {
                     let mut selected=self.psn.selected.contains(&o.id);if ui.checkbox(&mut selected,&o.title).changed(){if selected{self.psn.selected.insert(o.id.clone());}else{self.psn.selected.remove(&o.id);}}
                     if let Some(record)=state.history.iter().rev().find(|r|r.offer_id==o.id){ui.label(format!("{} · {}",record.outcome.label(),record.recorded_by.label()));}
                     if ui.add_enabled(self.rx.is_none(),egui::Button::new("Open claim page")).clicked(){self.open_psn_offer(o.id.clone());}
+                    let mut excluded=self.psn.policy.excluded_offers.contains(&o.id);
+                    if ui.add_enabled(self.rx.is_none(),egui::Checkbox::new(&mut excluded,"Exclude from matching offers")).changed(){
+                        self.psn.policy.excluded_offers.retain(|id|id!=&o.id);
+                        if excluded{self.psn.policy.excluded_offers.push(o.id.clone());}
+                        self.save_psn_categories();
+                    }
                     ui.label(format!("{} · {} · Edition: {}",o.category.label(),o.price.as_deref().unwrap_or("Price unknown — verify on PlayStation"),o.edition.as_deref().unwrap_or("Unknown")));
                     ui.label(format!("Platforms: {} · Subscription: {} · Base game needed: {}",if o.platforms.is_empty(){"Unknown".into()}else{o.platforms.join(", ")},known(o.subscription),known(o.base_game)));
                     ui.label(&o.entitlement);
@@ -265,6 +555,63 @@ impl App {
             egui::CollapsingHeader::new("Claim history").show(ui,|ui|for record in state.history.iter().rev().filter(|r|r.region==state.config.region&&r.title.to_lowercase().contains(&self.psn.search.to_lowercase())){
                 ui.label(format!("{} · {} · {} · {}",record.title,record.outcome.label(),record.recorded_by.label(),stamp(record.at)));ui.small(&record.evidence);
             });
+        });
+    }
+    fn save_psn_categories(&mut self) {
+        let policy = self.psn.policy.clone();
+        // Preferences are ready; automatic Sony actions remain disabled pending approval review.
+        self.dispatch(
+            Command::Psn {
+                command: psn::Command::SetClaimPreferences {
+                    preferences: policy,
+                },
+            },
+            "Saving PlayStation category preferences…",
+        );
+    }
+    fn psn_category_preferences(&mut self, ui: &mut egui::Ui, state: &psn::State) {
+        card(ui, |ui| {
+            ui.heading("What do you want to collect?");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Monthly games & giveaways").clicked() {
+                    self.psn.policy.categories = vec![Category::Monthly, Category::Giveaway];
+                }
+                if ui.button("All free categories").clicked() {
+                    self.psn.policy.categories = Category::ALL
+                        .into_iter()
+                        .filter(|c| *c != Category::Unknown)
+                        .collect();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for category in Category::ALL
+                    .into_iter()
+                    .filter(|c| *c != Category::Unknown)
+                {
+                    let mut included = self.psn.policy.categories.contains(&category);
+                    if ui.checkbox(&mut included, category.label()).changed() {
+                        self.psn.policy.categories.retain(|c| *c != category);
+                        if included {
+                            self.psn.policy.categories.push(category);
+                        }
+                    }
+                }
+            });
+            ui.small("Free-to-play, demos and trials are excluded by default. PS Plus monthly games need an existing subscription. Demos and trials remain limited access.");
+            ui.horizontal_wrapped(|ui| {
+                if primary(ui, "Save category preferences", self.rx.is_none()) {
+                    self.save_psn_categories();
+                }
+                if ui.button("Select matching unrecorded offers").clicked() {
+                    self.psn.selected = state
+                        .offers
+                        .iter()
+                        .filter(|o| self.psn.policy.matches(state, o))
+                        .map(|o| o.id.clone())
+                        .collect();
+                }
+            });
+            ui.small("Preferences select matching offers. Review and approve a concrete free-claim batch to start; there is no standing automatic opt-in.");
         });
     }
     fn open_psn_offer(&mut self, offer_id: String) {

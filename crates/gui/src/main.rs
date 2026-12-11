@@ -147,12 +147,43 @@ impl App {
         self.rx = Some(rx);
     }
     fn receive(&mut self) {
-        let result = self.rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        let result = self.rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(reply)=>Some(reply),
+            Err(mpsc::TryRecvError::Empty)=>None,
+            Err(mpsc::TryRecvError::Disconnected)=>Some(Err("The request ended without a reply. Check the queue and results before trying again.".into())),
+        });
         if let Some(result) = result {
             self.rx = None;
             self.busy.clear();
             self.last_poll = Instant::now();
             match result {
+                Ok(value) if value.get("psn_catalog_imported").is_some() => {
+                    if let Some(url) = value["psn_catalog_imported"].as_str() {
+                        self.psn.catalog_seen.insert(url.to_owned());
+                    }
+                    self.psn.catalog_next = value["has_next"].as_bool().unwrap_or(false);
+                    self.psn.catalog_pending = false;
+                    self.psn.catalog_candidate = None;
+                }
+                Ok(value) if value.get("psn_claim_permit").is_some() => {
+                    if let Some(view) = self.psn.view.as_ref()
+                        && value["request_id"].as_str() == Some(view.request.id.as_str())
+                        && let Some(mode) = value["psn_claim_permit"].as_str()
+                        && matches!(mode, "offer" | "checkout")
+                    {
+                        let title = self
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| {
+                                s.psn.offers.iter().find(|o| o.id == view.request.offer_id)
+                            })
+                            .map(|o| o.title.as_str())
+                            .unwrap_or("");
+                        if view.bridge(mode, title).is_err() {
+                            self.error="The claim action could not be delivered; inspect Sony before retrying".into();
+                        }
+                    }
+                }
                 Ok(value) if value["psn_browser_session"] == true => {
                     if let Some(request) = self
                         .snapshot
@@ -184,6 +215,15 @@ impl App {
                         ));
                     }
                 }
+                Ok(value)
+                    if value
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| v != env!("CARGO_PKG_VERSION")) =>
+                {
+                    self.error="A different version of the worker is running. Use Quit and pause in the previous version, then reopen this app.".into();
+                    self.snapshot = None;
+                }
                 Ok(value) => match serde_json::from_value::<Snapshot>(value) {
                     Ok(snapshot) => {
                         if let Some(review) = &mut self.review
@@ -204,6 +244,10 @@ impl App {
                     Err(_) => self.error = "Invalid worker response".into(),
                 },
                 Err(error) => {
+                    if self.psn.catalog && self.psn.catalog_pending {
+                        self.psn.catalog_failed = true;
+                        self.psn.catalog_pending = false;
+                    }
                     if let Some(login) = &mut self.login
                         && login.submitted
                     {
@@ -336,6 +380,9 @@ impl App {
                         .corner_radius(8.)
                         .inner_margin(12.)
                         .show(ui, |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                self.error.clear();
+                            }
                             ui.label(
                                 RichText::new(&self.error).color(Color32::from_rgb(255, 185, 185)),
                             );
@@ -349,13 +396,17 @@ impl App {
                     return;
                 }
                 match self.page {
-                    Page::Overview => self.overview(ui),
+                    Page::Overview => {
+                        egui::ScrollArea::vertical().show(ui, |ui| self.overview(ui));
+                    }
                     Page::Library => self.library(ui, false),
                     Page::Results => self.library(ui, true),
                     Page::Choice => self.choices(ui),
                     Page::Review => self.review(ui),
                     Page::Queue => self.queue(ui),
-                    Page::Settings => self.settings(ui),
+                    Page::Settings => {
+                        egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
+                    }
                     Page::Psn => self.psn_page(ui),
                 }
             });
@@ -385,10 +436,28 @@ impl App {
         }
     }
     fn overview(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Connect once. Review a batch. Let the queue handle the rest.")
-                .color(MUTED),
-        );
+        let next = match &self.snapshot {
+            None => "Loading your private library…",
+            Some(s)
+                if s.batches
+                    .iter()
+                    .any(|b| matches!(b.state.as_str(), "running" | "cooldown")) =>
+            {
+                "A batch is in progress. Open Active queue to follow it or pause."
+            }
+            Some(s) if !s.humble.connected => {
+                "Connect Humble below to load your games. PlayStation works independently."
+            }
+            Some(s) if !s.steam.connected => "Connect Steam to check which games you already own.",
+            Some(s) if s.games.is_empty() => {
+                "Both accounts are connected. Synchronize your library to get started."
+            }
+            Some(_) => "Synchronize for recent changes, then choose games to review.",
+        };
+        ui.label(RichText::new(next).color(ACCENT));
+        if ui.link("Browse PlayStation offers").clicked() {
+            self.page = Page::Psn;
+        }
         ui.add_space(22.);
         if let Some(snapshot) = &self.snapshot {
             let total = snapshot.games.len();
@@ -435,7 +504,12 @@ impl App {
                 }
             });
         }
-        if let Some(deadline) = self.snapshot.as_ref().and_then(|s| s.steam_retry_at) {
+        if let Some(deadline) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.steam_retry_at)
+            .filter(|t| *t > now())
+        {
             ui.add_space(12.);
             ui.label(
                 RichText::new(format!(
@@ -1054,6 +1128,20 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Dispose the child view while its native parent still exists.
         self.login = None;
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.psn.claim_run.active())
+        {
+            let _ = ipc::blocking_request(
+                self.demo,
+                Command::Psn {
+                    command: humble_redeemer_core::psn::Command::ClaimBatch {
+                        command: humble_redeemer_core::psn::claims::Command::Pause,
+                    },
+                },
+            );
+        }
         if let Some(view) = self.psn.view.take()
             && let Ok(cookies) = view.cookies()
         {
@@ -1078,7 +1166,41 @@ impl eframe::App for App {
             gtk::main_iteration_do(false);
         }
         self.receive();
+        if self.psn.batch_fixture
+            && self.rx.is_none()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.psn.claim_run.items.is_empty())
+        {
+            if let Some(request) = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.psn.open_request.as_ref())
+            {
+                self.dispatch(
+                    Command::Psn {
+                        command: humble_redeemer_core::psn::Command::Close {
+                            request_id: request.id.clone(),
+                        },
+                    },
+                    "Closing the previous synthetic fixture…",
+                );
+            } else {
+                self.dispatch(
+                    Command::Psn {
+                        command: humble_redeemer_core::psn::Command::ClaimBatch {
+                            command: humble_redeemer_core::psn::claims::Command::Start {
+                                offer_ids: vec!["psn-demo-0".into()],
+                            },
+                        },
+                    },
+                    "Testing the synthetic PSN claim batch…",
+                );
+            }
+        }
         if self.psn.fixture
+            && !self.psn.batch_fixture
             && self.rx.is_none()
             && self.psn.last_request.is_none()
             && let Some(state) = self.snapshot.as_ref().map(|s| &s.psn)
@@ -1117,6 +1239,9 @@ impl eframe::App for App {
                 }
                 Err(error) => self.psn.browser_error = safe_text(&error.to_string()),
             }
+        }
+        if self.rx.is_none() {
+            self.poll_psn_bridge();
         }
         if self.rx.is_none()
             && self.psn.request.is_none()
@@ -1182,7 +1307,10 @@ impl eframe::App for App {
                     (Provider::Humble, &snapshot.humble),
                     (Provider::Steam, &snapshot.steam),
                 ] {
-                    if connection.native_login && !self.dismissed_logins.contains(&provider) {
+                    if connection.native_login
+                        && connection.signing_in
+                        && !self.dismissed_logins.contains(&provider)
+                    {
                         self.login_requested = Some(provider);
                         break;
                     }
@@ -1226,7 +1354,16 @@ impl eframe::App for App {
             if worker_ready
                 && (!self.login_fixture
                     || self.login.as_ref().is_some_and(|login| login.fixture_ready))
-                && (!self.psn.fixture || self.psn.view.as_ref().is_some_and(|view| view.loaded()))
+                && (if self.psn.batch_fixture {
+                    self.snapshot.as_ref().is_some_and(|s| {
+                        s.psn.history.iter().any(|r| {
+                            r.recorded_by == humble_redeemer_core::psn::RecordedBy::AppObserved
+                                && r.outcome == humble_redeemer_core::psn::Confirmation::Claimed
+                        })
+                    })
+                } else {
+                    !self.psn.fixture || self.psn.view.as_ref().is_some_and(|view| view.loaded())
+                })
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if self.smoke_started.elapsed() > Duration::from_secs(30) {
@@ -1242,6 +1379,7 @@ impl eframe::App for App {
                         "psn_has_view":self.psn.view.is_some(),
                         "psn_loaded":self.psn.view.as_ref().is_some_and(|view|view.loaded()),
                         "psn_error":safe_text(&self.psn.browser_error),
+                        "psn_claim_run":self.snapshot.as_ref().map(|s|&s.psn.claim_run),
                         "psn_request_received":self.psn.request.is_some(),
                     });
                     let _ = std::fs::write(
@@ -1349,7 +1487,8 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let smoke = args.iter().any(|a| a == "--smoke-test");
     let login_fixture = args.iter().any(|a| a == "--login-demo");
-    let psn_fixture = args.iter().any(|a| a == "--psn-demo");
+    let psn_claim_fixture = args.iter().any(|a| a == "--psn-claims-demo");
+    let psn_fixture = psn_claim_fixture || args.iter().any(|a| a == "--psn-demo");
     let demo = smoke || login_fixture || psn_fixture || args.iter().any(|a| a == "--demo");
     #[cfg(target_os = "linux")]
     gtk::gdk::set_allowed_backends("x11");
@@ -1396,6 +1535,7 @@ fn main() -> eframe::Result {
             let mut app = App::new(demo, smoke);
             if psn_fixture {
                 app.psn.fixture = true;
+                app.psn.batch_fixture = psn_claim_fixture;
                 app.page = Page::Psn;
             }
             #[cfg(target_os = "macos")]
@@ -1413,6 +1553,15 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lost_worker_reply_releases_busy_state() {
+        let mut app = App::new(true, false);
+        let (tx, rx) = mpsc::channel();
+        app.rx = Some(rx);
+        drop(tx);
+        app.receive();
+        assert!(app.rx.is_none() && app.error.contains("without a reply"));
+    }
     #[test]
     fn stale_batch_screens_offer_review_instead_of_resume_or_expired_cooldown() {
         let directory = tempfile::tempdir().unwrap();

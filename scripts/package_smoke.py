@@ -28,6 +28,11 @@ def exercise(binary_dir):
                 import json
                 psn_state = json.loads(subprocess.check_output([str(binary_dir / ('hrctl' + suffix)), '--demo', '--json', 'psn', 'report'], env=env, timeout=30))
                 assert not psn_state['history'], 'Opening a synthetic page must never confirm ownership'
+                subprocess.run([*command, '--psn-claims-demo'], env=env, check=True, timeout=60)
+                psn_state = json.loads(subprocess.check_output([str(binary_dir / ('hrctl' + suffix)), '--demo', '--json', 'psn', 'report'], env=env, timeout=30))
+                assert len(psn_state['history']) == 1 and psn_state['history'][0]['recorded_by'] == 'app_observed'
+                assert psn_state['history'][0]['outcome'] == 'claimed'
+                assert not psn_state['claim_run']['account_hash'], 'Account bindings must not enter reports'
 
             except subprocess.CalledProcessError:
                 diagnostics=Path(data)/'smoke-diagnostics.json'

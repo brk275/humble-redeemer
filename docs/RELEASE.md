@@ -1,13 +1,27 @@
-# Humble Redeemer 0.2.0 — PSN assistant prerelease
+# Humble Redeemer 1.0
 
-The new **PlayStation** inbox tracks public free-content offers by store locale, with category/platform filters, user-operated claim checklists, local history and optional deadline reminders. Official pages open inside the app, with a normal-browser fallback. Supported embedded cookies use the encrypted local vault; passwords stay on Sony's pages.
+Free, open-source desktop software for reviewing Humble keys, checking exact Steam ownership and managing an approved queue. Your history stays on your computer. No telemetry.
 
-Open an individual claim page directly or prepare a multi-item checklist. Operate Sony's page yourself, or explicitly delegate a browser session to an assistant. Local history distinguishes **User-confirmed** and **Assistant-observed** results. CLI/MCP can query offers, manage checklists and report scoped observations; they cannot establish verified ownership, read sessions, submit checkout or enroll subscriptions.
+## Choose a download
 
-**Coverage limit:** Discovery is not an exhaustive Store catalog. Some current public Store pages return only a JavaScript shell. The app preserves cached data, shows coverage gaps and Unknown fields, and accepts manual official offer links for missing games, DLC and packs. US English editorial recognition is the initial live-tested catalog path. Subscription games, limited trials, demos and permanent giveaways have distinct labels. See [PSN usage and limitations](https://github.com/brk275/humble-redeemer/blob/v0.2.0/docs/PSN.md).
+| System | File |
+| --- | --- |
+| Mac with Apple Silicon | arm64 DMG |
+| Mac with Intel | x64 DMG |
+| Windows x64 | EXE installer |
+| Linux x64 | DEB or AppImage |
 
-Humble/Steam records and approved-batch rules are preserved. All public tests and CI use synthetic data. See [verification status](https://github.com/brk275/humble-redeemer/blob/v0.2.0/docs/VERIFICATION.md) for platform evidence and the separately verified live assisted-browser claims. Live embedded Sony sign-in/cookie restoration remains unverified; native restoration has synthetic coverage.
+The packages are unsigned by a publisher. The Mac app is ad-hoc signed and has no Apple notarization. Compare the file's SHA-256 digest with the matching checksum file. Each package includes dependency notices.
 
-Installers remain **unsigned by a publisher**; macOS bundles are ad-hoc signed, not notarized. Checksums and dependency license notices accompany the packages. No telemetry or real account material is included.
+Upgrading from an earlier version? Use **Quit and pause** before replacing the app. Keep your existing application data and review the queue after opening 1.0.
 
-Tagged CI builds stage a draft prerelease. Publication follows inspection of the final extracted installers and a private comparison against known sensitive values; CI never receives those private values.
+## What's new
+
+- The overview guides you through connections, synchronization and review. Expired sessions no longer interrupt startup with a succession of login panels.
+- Steam cooldowns survive restarts. Interrupted requests require reconciliation before another attempt.
+- PlayStation adds in-app Plus pack discovery, category preferences and clearer results. The optional experimental batch checks English controls and a single exact zero-dollar cart. It pauses on uncertain submissions. Sony may restrict automated account activity. Manual checklists remain available.
+- SQLite, the MCP SDK, cookie handling and JSON parsing have been updated.
+
+[Setup and privacy](https://github.com/brk275/humble-redeemer/blob/v1.0.0/README.md) · [Verification and live service limits](https://github.com/brk275/humble-redeemer/blob/v1.0.0/docs/VERIFICATION.md) · [Report a bug without private data](https://github.com/brk275/humble-redeemer/issues)
+
+This is an unofficial project. Services can change or require a new login. Automated package checks use synthetic accounts. Live embedded Sony checkout remains unverified.

@@ -12,6 +12,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 clap = { version = "4", features = ["derive"] }
-rmcp = { version = "1.4", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.9", features = ["server", "macros", "transport-io"] }
 schemars = "1"
 
