@@ -6,6 +6,18 @@
   const all = selector => roots.flatMap(root=>[...root.querySelectorAll(selector)]).filter(visible);
   const canonical = u => {const v=new URL(u);return v.origin+v.pathname;};
   let attemptedOffer=false, attemptedCheckout=false;
+  let profileCheck=null;
+  // Only dismiss a profile panel opened by this adapter. Never click through it.
+  function dismissProfile(link) {
+    const panel=link?.closest('[role="dialog"],[role="menu"],aside,nav');
+    const close=panel && [...panel.querySelectorAll('button')].find(b=>
+      visible(b) && /^close( account)?( menu)?$/i.test(b.getAttribute('aria-label')||text(b)));
+    if(close){close.click();return true;}
+    if(profileCheck?.button?.isConnected && profileCheck.button.getAttribute('aria-expanded')==='true'){
+      profileCheck.button.click();return true;
+    }
+    return false;
+  }
   const emit=value=>{
     if(window===top)window.ipc.postMessage(JSON.stringify(value));
     else parent.postMessage({hrPsnToken:token,hrPsnObservation:value},'*');
@@ -21,9 +33,23 @@
         (['hrpsnfixture:','http:'].includes(location.protocol) && ['localhost','hrpsnfixture.localhost'].includes(location.hostname)))){
       emit(a.hrPsnObservation);return;
     }
-    if (!a || a.hrPsnToken!==token || !['inspect','offer','checkout','catalog','next'].includes(a.mode)) return;
+    if (!a || a.hrPsnToken!==token || !['account','restore','inspect','offer','checkout','catalog','next'].includes(a.mode)) return;
     if (window===top && event.source!==window) return;
     if (window!==top && event.source!==parent) return;
+    if (a.mode==='account' || a.mode==='restore') {
+      if(window!==top || location.origin!=='https://store.playstation.com') return;
+      const avatar=all('button').some(b=>b.querySelector('img[alt="Account"]'));
+      const profile=all('a[href*="entry=psn_profile"]').length>0;
+      const signIn=all('button,a').filter(e=>/^Sign In$/i.test(text(e)));
+      if(!signIn.length && (profile || avatar))emit({account_ready:true});
+      else if(!profile && !avatar && signIn.length===1 && !signIn[0].disabled &&
+              document.readyState==='complete' && [a.url, a.url+'pages/latest'].includes(canonical(location.href)) &&
+              !all('form input[type=password], [role=dialog], [aria-modal=true]').length) {
+        if(a.mode==='restore') signIn[0].click();
+        else emit({sign_in_visible:true});
+      }
+      return;
+    }
     if (a.mode==='catalog' || a.mode==='next') {
       if (location.hostname!=='store.playstation.com' || !location.pathname.includes('/category/50140526-145d-46be-9e23-c1fee7290df2/')) return;
       const next=all('button').find(b=>b.getAttribute('aria-label')==='Go to next page' && !b.disabled);
@@ -81,12 +107,21 @@
     const main=all('[data-qa="mfeCtaMain"]')[0];
     if(!main){send('loading');return;}
     if(!accountLabel){
+      if(attemptedOffer && (text(main)==='Owned'||/^(Download from Library|In library)$/.test(text(main.querySelector('[data-qa="mfeCtaMain#cta#action"]'))))){
+        const button=all('button').find(b=>b.querySelector('img[alt="Account"]'));
+        if(button && button.getAttribute('aria-expanded')!=='true'){profileCheck={button,url};button.click();}
+      }
       const button=all('button').find(b=>b.querySelector('img[alt="Account"]'));
       if(!button && all('button,a').some(e=>/^Sign In$/i.test(text(e)))){send('sign_in');return;}
-      if(button && button.getAttribute('aria-expanded')!=='true')button.click();
+      if(button && button.getAttribute('aria-expanded')!=='true' && !attemptedOffer){
+        profileCheck={button,url};button.click();
+      }
       send('loading');return;
     }
-    if(text(main)==='Owned'){send('owned');return;}
+    if(text(main)==='Owned'){
+      if(profileCheck?.url===url)dismissProfile(account);
+      send('owned');return;
+    }
     if(/Not available for purchase/.test(text(main))){send('unavailable');return;}
     const action=main.querySelector('[data-qa="mfeCtaMain#cta#action"]');
     const price=main.querySelector('[data-qa="mfeCtaMain#offer0#finalPrice"]');
@@ -96,7 +131,20 @@
     if(!/^(Free|\$0\.00)$/.test(text(price)) || !/^Add to (Library|Cart)$/.test(text(action))){send('paid');return;}
     if(a.mode==='offer'){
       if(attemptedOffer)return;
-      attemptedOffer=true;action.click();return;
+      attemptedOffer=true;
+      if(!profileCheck){action.click();return;}
+      if(profileCheck.url!==url || !dismissProfile(account)){send('error');return;}
+      const approvedPrice=text(price),approvedAction=text(action);
+      // Wait for the overlay to go away, then recheck the exact same controls.
+      setTimeout(()=>{
+        if(visible(account)||!action.isConnected||!visible(action)||action.disabled||
+           !price.isConnected||!visible(price)||text(price)!==approvedPrice||text(action)!==approvedAction||
+           (!fixture && canonical(location.href)!==url)||
+           all('input[type="password"],input[autocomplete="one-time-code"],[role="dialog"],[role="alert"],input[type="checkbox"]:not(:checked)').length||
+           all('button,a').some(b=>/^Sign In$/i.test(text(b)))){send('error');return;}
+        action.click();
+      },450);
+      return;
     }
     send(text(action)==='Add to Library'?'zero_library':'zero_cart');
   });

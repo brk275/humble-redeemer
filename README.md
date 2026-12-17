@@ -16,8 +16,6 @@ A native Rust desktop app for managing Humble Bundle keys and activating them on
 - Local CLI and official Rust SDK stdio MCP tools. Assistant responses never contain passwords, cookies or product keys.
 - Local CSV history migration that preserves ambiguous legacy outcomes and leaves original files unchanged.
 
-![Synthetic embedded sign-in; no real account data](assets/embedded-sign-in-demo.png)
-
 ## Install
 
 Download your platform's installer from [GitHub Releases](https://github.com/brk275/humble-redeemer/releases). Packages are **unsigned by a publisher**; macOS bundles have an ad-hoc signature, not Apple notarization. A signature or release download alone is not proof of live account testing. See [verification status](docs/VERIFICATION.md).
@@ -33,12 +31,10 @@ The default embedded sign-in needs no separate Chrome/Firefox window or browser 
 - **Linux** · Install the DEB on compatible Debian-based systems or make the AppImage executable and launch it. See the desktop dependencies above.
 - **Updating** · Use **Quit and pause** before replacing an earlier build. Keep your private application data in place. Reopen the app and check the queue before resuming. A new unsigned build may prompt for vault access again.
 
-Try the isolated demo from a terminal with `humble-redeemer --demo`. It uses synthetic games and needs no account.
-
 ## Use
 
 1. Open Humble Redeemer and connect Humble and Steam in the embedded official pages. Enter credentials and finish security checks there. The app closes the view after it independently verifies the background session.
-2. Synchronize the library. Select eligible games or existing Choice entitlements.
+2. Choose **Sync library**. Use **Review keys** on the overview to see eligible games, or open **Humble Choice** to review existing entitlements.
 3. Review the exact titles and reveal permission. Revealing keys removes gift-link availability.
 4. Approve the batch once. The worker keeps processing that scope when the window closes.
 5. Review distinct outcomes in Results. Use Settings for local history imports and exports.
@@ -51,7 +47,7 @@ The legacy Python tool must finish or be paused before starting a Rust redemptio
 
 ## PlayStation
 
-Open **PlayStation**, choose your Sony account’s store locale, and refresh public offers. Each offer has an **Open claim page** action; multi-item checklists are optional. You can complete a claim yourself, or explicitly ask an assistant to help in a signed-in browser. Local history distinguishes **User-confirmed**, **Assistant-observed** and **App-observed** results; none establishes independently verified ownership. All free-content categories can be tracked, with manual official links for missing offers. Discovery is incomplete when public Store pages expose only a JavaScript shell; coverage gaps and Unknown fields are shown explicitly. Use **Read all Plus packs in app** for rendered pack discovery and **Review selected free-claim batch** for an experimental, once-approved native batch. The app requires exact zero-cost offers, skips owned/paid items and pauses on uncertain results. No standing auto-claim opt-in or subscription enrollment is included. See [PSN setup, browser fallback, privacy and assistant commands](docs/PSN.md).
+Open **PlayStation**, choose your Sony account’s store locale, and refresh public offers. Each offer has an **Open claim page** action; multi-item checklists are optional. You can complete a claim yourself, or explicitly ask an assistant to help in a signed-in browser. Local history distinguishes **User-confirmed**, **Assistant-observed** and **App-observed** results; none establishes independently verified ownership. All free-content categories can be tracked, with manual official links for missing offers. Discovery is incomplete when public Store pages expose only a JavaScript shell; coverage gaps and Unknown fields are shown explicitly. Use **Refresh Plus packs** for rendered pack discovery and **Review free claims** for an experimental, once-approved native batch. The app requires exact zero-cost offers, skips owned/paid items and pauses on uncertain results. No standing auto-claim opt-in or subscription enrollment is included. See [PSN setup, browser fallback, privacy and assistant commands](docs/PSN.md).
 
 ## CLI
 
@@ -72,7 +68,7 @@ hrctl export redemption-report.csv
 hrctl quit --pause
 ```
 
-`--demo` selects an entirely separate synthetic profile and makes no account or activation requests. `humble-redeemer --demo` opens its GUI. `hrctl mcp` starts the local assistant interface; see [MCP setup](docs/MCP.md).
+`hrctl mcp` starts the local assistant interface; see [MCP setup](docs/MCP.md).
 
 ## Build and test
 
@@ -82,7 +78,7 @@ Use current stable Rust with a native compiler toolchain. On Linux install the d
 cargo build --workspace --locked
 cargo test --workspace --locked
 python3 scripts/smoke.py
-cargo run -p humble-redeemer -- --demo
+cargo run -p humble-redeemer
 ```
 
 Native CI builds and launches the GUI on all target platforms, runs the worker/CLI/MCP integration checks, and packages installers. CI uses synthetic data and never receives account credentials or real keys.

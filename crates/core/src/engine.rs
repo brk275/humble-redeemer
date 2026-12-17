@@ -24,6 +24,7 @@ pub struct Engine {
     owned: HashSet<u32>,
     owned_checked: bool,
     steam_identity: Option<String>,
+    refresh_due: HashMap<Provider, i64>,
     auth_retry_at: HashMap<Provider, i64>,
 }
 impl Engine {
@@ -45,6 +46,7 @@ impl Engine {
             owned: HashSet::new(),
             owned_checked: false,
             steam_identity: None,
+            refresh_due: HashMap::new(),
             auth_retry_at: HashMap::new(),
         };
         if demo {
@@ -351,6 +353,7 @@ impl Engine {
                         crate::browser::steam_account_id(&browser.cookies().await?);
                 }
                 self.auth_retry_at.remove(&provider);
+                self.refresh_due.remove(&provider);
                 self.browsers.insert(provider, browser);
                 self.connections.insert(
                     provider,
@@ -689,10 +692,55 @@ impl Engine {
         }
         Ok(())
     }
+    // Validate only previously verified native sessions. Provider rotations
+    // are saved by persist_native_sessions, never by an account-changing login.
+    async fn maintain_session(&mut self, provider: Provider) {
+        if !self.connections[&provider].connected
+            || !self.browsers.get(&provider).is_some_and(Browser::is_native)
+            || self
+                .auth_retry_at
+                .get(&provider)
+                .is_some_and(|t| *t > now())
+        {
+            return;
+        }
+        let deadline = self
+            .refresh_due
+            .entry(provider)
+            .or_insert_with(|| now() + 6 * 3600);
+        if *deadline > now() {
+            return;
+        }
+        let browser = &self.browsers[&provider];
+        let result = browser.authenticated().await;
+        let c = self.connections.get_mut(&provider).unwrap();
+        match result {
+            Ok(true) => {
+                *deadline = now() + 6 * 3600;
+                c.message = "Session verified in the background.".into();
+            }
+            Ok(false) => {
+                c.connected = false;
+                c.native_login = true;
+                c.signing_in = false;
+                c.message = "The provider requires sign-in again. Connect to continue.".into();
+                self.refresh_due.remove(&provider);
+            }
+            Err(error) => {
+                *deadline = browser.native_auth_retry_at().max(now() + 900);
+                self.auth_retry_at.insert(provider, *deadline);
+                c.message = format!(
+                    "Last verified session saved. Retrying automatically. {}",
+                    safe_text(&error.to_string())
+                );
+            }
+        }
+    }
     pub async fn tick(&mut self) -> Result<()> {
         self.psn.tick(&mut self.store, self.demo).await?;
         if !self.demo {
             for provider in [Provider::Humble, Provider::Steam] {
+                self.maintain_session(provider).await;
                 if self.connections[&provider].signing_in
                     && self
                         .auth_retry_at
@@ -733,12 +781,20 @@ impl Engine {
                             }
                         }
                         Err(error) => {
+                            let delay = if error
+                                .to_string()
+                                .contains("verification page is unavailable")
+                            {
+                                3600
+                            } else {
+                                60
+                            };
                             let deadline = self
                                 .browsers
                                 .get(&provider)
                                 .map(|b| b.native_auth_retry_at())
                                 .unwrap_or(0)
-                                .max(now() + 60);
+                                .max(now() + delay);
                             self.auth_retry_at.insert(provider, deadline);
                             let connection = self.connections.get_mut(&provider).unwrap();
                             connection.message = safe_text(&error.to_string());
@@ -1967,6 +2023,25 @@ mod regression_tests {
         assert_ne!(changed, binding);
         e.bind_session(Provider::Steam, &changed).unwrap();
         assert!(e.validate_review(&batch).is_err());
+    }
+    #[tokio::test]
+    async fn native_refresh_schedules_only_connected_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = Engine::new(Store::open(dir.path().into(), true).unwrap(), true).unwrap();
+        let provider = Provider::Steam;
+        let browser=Browser::from_native(provider,vec![json!({"name":"sessionid","domain":"store.steampowered.com","value":"synthetic-session"})],"Synthetic fixture".into()).unwrap();
+        e.browsers.insert(provider, browser);
+        e.connections.get_mut(&provider).unwrap().connected = false;
+        e.maintain_session(provider).await;
+        assert!(e.refresh_due.is_empty());
+        e.connections.get_mut(&provider).unwrap().connected = true;
+        let start = now();
+        e.maintain_session(provider).await;
+        assert!(e.refresh_due[&provider] >= start + 6 * 3600);
+        e.refresh_due.insert(provider, 0);
+        e.auth_retry_at.insert(provider, now() + 3600);
+        e.maintain_session(provider).await;
+        assert_eq!(e.refresh_due[&provider], 0);
     }
     #[tokio::test]
     async fn transient_authentication_failure_keeps_saved_state_and_backs_off() {

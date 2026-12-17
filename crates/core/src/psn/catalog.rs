@@ -22,6 +22,31 @@ pub fn packs_url(region: &str, page: usize) -> String {
     )
 }
 impl State {
+    pub fn packs_current(&self) -> bool {
+        let root = packs_url(&self.config.region, 1);
+        self.sources.iter().any(|s| {
+            s.url == root && s.issue.is_none() && s.last_success.is_some_and(|t| now() - t < 86400)
+        })
+    }
+    pub fn remaining_packs(&self) -> HashSet<String> {
+        let root = packs_url(&self.config.region, 1);
+        if !self.packs_current() {
+            return HashSet::new();
+        }
+        self.offers
+            .iter()
+            .filter(|o| {
+                o.category == Category::Pack
+                    && o.source == root
+                    && self.catalog_ids.contains(&o.id)
+                    && self.matches_claim_preferences(o)
+                    && o.price
+                        .as_deref()
+                        .is_none_or(|p| matches!(p, "Free" | "$0.00" | "Included"))
+            })
+            .map(|o| o.id.clone())
+            .collect()
+    }
     pub(super) fn import_catalog(&mut self, store: &Store, page: Page) -> Result<()> {
         validate_region(&self.config.region)?;
         if !(1..=12).contains(&page.page)
@@ -56,17 +81,38 @@ impl State {
                 entitlement:"PS Plus pack; base-game and delivery requirements must be checked on the exact product page".into(),
                 deadline:None,url:url.into(), source:packs_url(&self.config.region,1),checked_at:now() });
         }
+        let root = packs_url(&self.config.region, 1);
+        let mut ids = if page.page == 1 {
+            HashSet::new()
+        } else {
+            self.catalog_scan
+                .as_ref()
+                .filter(|(source, next, _)| source == &root && *next == page.page)
+                .ok_or_else(|| anyhow!("Catalog pages arrived out of order. Restart at page one."))?
+                .2
+                .clone()
+        };
+        ids.extend(offers.keys().cloned());
+        let count = ids.len();
         let tx = store.db.unchecked_transaction()?;
         for offer in offers.values() {
             put_row(store, "psn_offers", &offer.id, offer)?;
         }
+        if !page.has_next {
+            store.setting("psn-current-catalog", &serde_json::to_string(&ids)?)?;
+        }
         tx.commit()?;
+        if page.has_next {
+            self.catalog_scan = Some((root.clone(), page.page + 1, ids));
+        } else {
+            self.catalog_scan = None;
+            self.catalog_ids = ids;
+        }
         for offer in offers.into_values() {
             self.offers.retain(|o| o.id != offer.id);
             self.offers.push(offer);
         }
-        let root = packs_url(&self.config.region, 1);
-        let count = self.offers.iter().filter(|o| o.source == root).count();
+
         self.sources.retain(|s| s.url != root);
         self.sources.push(Source {
             name: "Rendered PS Plus packs".into(),
@@ -90,6 +136,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let store = Store::open(d.path().into(), true).unwrap();
         let mut s = State::load(&store, true).unwrap();
+        s.save_config(&store).unwrap();
         let before = s.offers.len();
         let card = Card {
             url: "https://store.playstation.com/en-us/product/SYNTHETIC-PACK".into(),
@@ -115,6 +162,19 @@ mod tests {
         s.import_catalog(&store, no_slash).unwrap();
         assert!(s.sources.last().unwrap().issue.is_none());
         assert!(s.sources.last().unwrap().last_success.is_some());
+        assert!(s.remaining_packs().is_empty());
+        let mut current = page.clone();
+        current.cards[0].url = "https://store.playstation.com/en-us/product/NEW-PACK".into();
+        current.cards[0].price = None;
+        current.has_next = false;
+        s.import_catalog(&store, current).unwrap();
+        assert_eq!(s.remaining_packs().len(), 1);
+        assert_eq!(s.sources.last().unwrap().count, 1);
+        assert_eq!(
+            s.remaining_packs(),
+            State::load(&store, true).unwrap().remaining_packs()
+        );
+        let before = before + 1;
         let mut bad = page;
         bad.cards.push(Card {
             url: "https://example.com/en-us/product/OTHER".into(),

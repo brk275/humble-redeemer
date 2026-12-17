@@ -130,6 +130,72 @@ impl Run {
     }
 }
 impl State {
+    // History is local evidence, never a permit to click or to switch accounts.
+    // Public snapshots from older workers can also be reconciled for display.
+    pub fn reconcile_history(&mut self) -> bool {
+        if !self.claim_run.paused {
+            return false;
+        }
+        let Some(list) = self
+            .checklists
+            .iter()
+            .find(|c| c.id == self.claim_run.checklist_id)
+        else {
+            return false;
+        };
+        if list.region != self.config.region
+            || list
+                .offer_ids
+                .iter()
+                .ne(self.claim_run.items.iter().map(|i| &i.offer_id))
+            || self.claim_scope(&list.offer_ids).as_ref().ok() != Some(&self.claim_run.scope)
+        {
+            return false;
+        }
+        let mut changed = false;
+        for item in &mut self.claim_run.items {
+            if matches!(item.phase, Phase::Claimed | Phase::Owned | Phase::Skipped) {
+                continue;
+            }
+            let Some(offer) = self
+                .offers
+                .iter()
+                .find(|o| o.id == item.offer_id && o.region == list.region)
+            else {
+                continue;
+            };
+            let Some(record) = self.history.iter().rev().find(|r| {
+                r.offer_id == item.offer_id
+                    && r.region == list.region
+                    && r.title == offer.title
+                    && r.at >= list.created_at
+            }) else {
+                continue;
+            };
+            item.phase = match record.outcome {
+                Confirmation::Claimed => Phase::Claimed,
+                Confirmation::AlreadyOwned => Phase::Owned,
+                _ => continue,
+            };
+            changed = true;
+        }
+        if changed && !self.claim_run.needs_reconciliation() {
+            if self.claim_run.can_resume() {
+                self.claim_run.message =
+                    "Local history matched. Remaining items are paused.".into();
+            } else {
+                self.claim_run.paused = false;
+                self.claim_run.message = "Batch complete. Matched local claim history. See history for the source of each result.".into();
+            }
+        }
+        changed
+    }
+    pub(super) fn reconcile_and_save(&mut self, store: &Store) -> Result<()> {
+        if self.reconcile_history() {
+            self.claim_run.save(store)?;
+        }
+        Ok(())
+    }
     pub(super) fn handle_claims(
         &mut self,
         store: &mut Store,
@@ -180,8 +246,13 @@ impl State {
             }
             Command::Pause => {
                 self.claim_run.paused = true;
-                self.claim_run.message =
-                    "Paused. A submitted claim must be reconciled before retrying.".into();
+                self.claim_run.message = if self.claim_run.needs_reconciliation() {
+                    "Paused. Check the submitted item before retrying."
+                } else {
+                    "Batch paused."
+                }
+                .into();
+                self.reconcile_history();
                 self.claim_run.save(store)?;
             }
             Command::Resume => {
@@ -469,6 +540,87 @@ mod tests {
         assert!(inspect(&mut s, &mut store, r).unwrap().is_none());
         assert!(s.claim_run.paused);
         assert!(s.history.is_empty());
+    }
+    #[tokio::test]
+    async fn separate_checklist_receipt_resolves_paused_submission_without_replay() {
+        let (_d, mut store, mut s) = setup();
+        let id = "psn-demo-0".to_string();
+        s.handle_claims(
+            &mut store,
+            Command::Start {
+                offer_ids: vec![id.clone()],
+            },
+        )
+        .unwrap();
+        let reading = reading(&s, Signal::ZeroCart);
+        inspect(&mut s, &mut store, reading).unwrap();
+        s.handle_claims(&mut store, Command::Pause).unwrap();
+        s.open_request = None;
+        let mut list = s.checklists.last().unwrap().clone();
+        list.id = "separate".into();
+        s.checklists.push(list.clone());
+        s.handle(
+            &mut store,
+            super::super::Command::RecordObservations {
+                checklist_id: list.id,
+                observations: vec![Observation {
+                    offer_id: id,
+                    outcome: ObservedOutcome::Claimed,
+                }],
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.claim_run.items[0].phase, Phase::Claimed);
+        assert!(!s.claim_run.paused && !s.claim_run.active());
+        assert!(s.open_request.is_none());
+        assert_eq!(Run::load(&store).unwrap().items[0].phase, Phase::Claimed);
+        assert!(s.handle_claims(&mut store, Command::Resume).is_err());
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(s.history[0].recorded_by, RecordedBy::AssistantObserved);
+        assert!(matches!(
+            serde_json::from_str::<ObservedOutcome>(r#""already_owned""#).unwrap(),
+            ObservedOutcome::AlreadyInLibrary
+        ));
+    }
+
+    #[test]
+    fn recovery_requires_matching_success_and_keeps_remaining_work_paused() {
+        let (_d, mut store, mut s) = setup();
+        s.save_config(&store).unwrap();
+        s.handle_claims(
+            &mut store,
+            Command::Start {
+                offer_ids: vec!["psn-demo-0".into(), "psn-demo-1".into()],
+            },
+        )
+        .unwrap();
+        let r = reading(&s, Signal::ZeroCart);
+        inspect(&mut s, &mut store, r).unwrap();
+        let offer = s.offers[0].clone();
+        s.record_app_claim(&store, &offer, false).unwrap();
+        assert!(!s.reconcile_history());
+        let mut recovered = State::load(&store, true).unwrap();
+        assert_eq!(recovered.claim_run.items[0].phase, Phase::Owned);
+        assert!(recovered.claim_run.can_resume() && !recovered.claim_run.active());
+        assert!(recovered.open_request.is_none());
+        assert!(!recovered.reconcile_history());
+        s.claim_run.paused = true;
+        for i in 0..6 {
+            let mut copy = s.clone();
+            let r = &mut copy.history[0];
+            match i {
+                0 => r.region = "fr-fr".into(),
+                1 => r.title.push_str(" deluxe"),
+                2 => r.at = 0,
+                3 => r.outcome = Confirmation::CouldNotClaim,
+                4 => r.offer_id = "unrelated".into(),
+                _ => copy.claim_run.scope.clear(),
+            }
+            assert!(!copy.reconcile_history());
+            assert!(copy.claim_run.needs_reconciliation());
+        }
     }
     fn setup() -> (tempfile::TempDir, Store, State) {
         let d = tempfile::tempdir().unwrap();

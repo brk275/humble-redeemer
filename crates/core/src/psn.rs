@@ -137,6 +137,7 @@ impl RecordedBy {
 #[serde(rename_all = "snake_case")]
 pub enum ObservedOutcome {
     Claimed,
+    #[serde(alias = "already_owned")]
     AlreadyInLibrary,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -164,6 +165,10 @@ pub struct OpenRequest {
 pub struct State {
     #[serde(default)]
     pub claim_run: claims::Run,
+    #[serde(default)]
+    pub catalog_ids: HashSet<String>,
+    #[serde(skip)]
+    catalog_scan: Option<(String, usize, HashSet<String>)>,
     pub config: Config,
     pub offers: Vec<Offer>,
     pub checklists: Vec<Checklist>,
@@ -210,6 +215,7 @@ pub enum Command {
         request_id: String,
         outcome: Confirmation,
     },
+    ConnectAccount,
     BrowserSession {
         request_id: String,
     },
@@ -242,6 +248,10 @@ impl State {
         store.db.execute_batch("CREATE TABLE IF NOT EXISTS psn_offers(id TEXT PRIMARY KEY,metadata TEXT NOT NULL); CREATE TABLE IF NOT EXISTS psn_checklists(id TEXT PRIMARY KEY,metadata TEXT NOT NULL); CREATE TABLE IF NOT EXISTS psn_history(id TEXT PRIMARY KEY,metadata TEXT NOT NULL);")?;
         let mut state = Self {
             claim_run: claims::Run::load(store)?,
+            catalog_ids: store
+                .get_setting("psn-current-catalog")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default(),
             config: store
                 .get_setting("psn-config")?
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -278,6 +288,7 @@ impl State {
                 state.offers.push(offer);
             }
         }
+        state.reconcile_and_save(store)?;
         Ok(state)
     }
     pub fn public(&self) -> Self {
@@ -459,10 +470,9 @@ impl State {
                         continue;
                     }
                     let (outcome, signal) = match observation.outcome {
-                        ObservedOutcome::Claimed => (
-                            Confirmation::Claimed,
-                            "reported a free claim followed by Owned, In library or Download from Library",
-                        ),
+                        ObservedOutcome::Claimed => {
+                            (Confirmation::Claimed, "reported a successful free claim")
+                        }
                         ObservedOutcome::AlreadyInLibrary => (
                             Confirmation::AlreadyOwned,
                             "reported Owned, In library or Download from Library before any claim",
@@ -484,6 +494,7 @@ impl State {
                 }
                 tx.commit()?;
                 self.history.extend(records);
+                self.reconcile_and_save(store)?;
             }
             Command::Confirm {
                 request_id,
@@ -507,6 +518,20 @@ impl State {
                 put_row(store, "psn_history", &record.id, &record)?;
                 self.history.push(record);
                 self.open_request = None;
+                self.reconcile_and_save(store)?;
+            }
+            Command::ConnectAccount => {
+                validate_region(&self.config.region)?;
+                if self.open_request.is_some() || self.claim_run.active() {
+                    bail!("Close the current PlayStation page before connecting");
+                }
+                self.open_request = Some(OpenRequest {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    checklist_id: String::new(),
+                    offer_id: String::new(),
+                    url: format!("https://store.playstation.com/{}/", self.config.region),
+                    requested_at: now(),
+                });
             }
             Command::BrowserSession { request_id } => {
                 self.request(&request_id)?;
@@ -523,7 +548,11 @@ impl State {
             } => {
                 self.request(&request_id)?;
                 validate_cookies(&cookies)?;
-                store.put_secret(&session_key(&self.config.region), &cookies)?;
+                // An empty WebView snapshot during launch/teardown is not a sign-out.
+                // Explicit ForgetSession is the way to clear the saved jar.
+                if !cookies.is_empty() {
+                    store.put_secret(&session_key(&self.config.region), &cookies)?;
+                }
             }
             Command::Close { request_id } => {
                 self.request(&request_id)?;
@@ -1320,6 +1349,55 @@ mod tests {
         )
         .unwrap();
         assert!(p.next.is_none());
+    }
+    #[tokio::test]
+    async fn account_window_is_independent_and_empty_snapshot_does_not_erase_session() {
+        let d = tempfile::tempdir().unwrap();
+        let mut store = Store::open(d.path().into(), true).unwrap();
+        let mut s = State::load(&store, true).unwrap();
+        s.handle(&mut store, Command::ConnectAccount, true)
+            .await
+            .unwrap();
+        let r = s.open_request.clone().unwrap();
+        assert!(r.offer_id.is_empty() && r.checklist_id.is_empty());
+        assert!(
+            s.handle(
+                &mut store,
+                Command::Confirm {
+                    request_id: r.id.clone(),
+                    outcome: Confirmation::Claimed
+                },
+                true
+            )
+            .await
+            .is_err()
+        );
+        for cookies in [
+            vec![json!({"name":"fixture","value":"synthetic","domain":"store.playstation.com"})],
+            vec![],
+        ] {
+            s.handle(
+                &mut store,
+                Command::SaveBrowserSession {
+                    request_id: r.id.clone(),
+                    cookies,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        let saved = s
+            .handle(
+                &mut store,
+                Command::BrowserSession { request_id: r.id },
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved["cookies"].as_array().unwrap().len(), 1);
+        assert!(s.history.is_empty() && s.checklists.is_empty());
     }
     #[tokio::test]
     async fn opening_and_saving_a_browser_never_confirm_a_claim_and_secrets_stay_private() {

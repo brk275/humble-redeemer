@@ -33,8 +33,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", default="release", choices=("release", "debug"))
     parser.add_argument("--skip-installers", action="store_true")
-    parser.add_argument("--demo-app", action="store_true", help="Separate local native-UI verification bundle")
+    parser.add_argument("--gui-only", type=Path, metavar="INSTALLED_APP",
+                        help="Local Mac GUI update. Preserve the installed signed worker byte for byte.")
     args = parser.parse_args()
+    if args.gui_only and (platform.system() != "Darwin" or not args.skip_installers):
+        parser.error("--gui-only requires macOS, --skip-installers and a production app")
     binary_dir = ROOT / "target" / args.profile
     output = ROOT / "dist"
     output.mkdir(exist_ok=True)
@@ -42,16 +45,40 @@ def main():
     arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
     system = platform.system()
     if system == "Darwin":
-        app = output / ("Humble Redeemer Demo.app" if args.demo_app else "Humble Redeemer.app")
+        app = output / "Humble Redeemer.app"
+        original = None
+        if args.gui_only:
+            installed = args.gui_only.resolve(strict=True)
+            if installed == app.resolve() or installed.is_relative_to(app.resolve()):
+                parser.error("The input bundle must be outside the build destination")
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", str(installed)], check=True)
+            info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
+            if (info.get("CFBundleIdentifier") != "io.github.brk275.humble-redeemer"
+                    or info.get("CFBundleVersion") != version):
+                parser.error("GUI-only updates require the same application and worker version")
+            original = installed / "Contents/MacOS/hrctl"
+            if original.is_symlink() or not original.is_file():
+                parser.error("Expected a regular bundled worker")
+            original_hash = hashlib.sha256(original.read_bytes()).digest()
         if app.exists(): shutil.rmtree(app)
         resources = app / "Contents/Resources"
         copy_common(app / "Contents/MacOS", binary_dir, support=resources)
         shutil.copy2(ROOT / "assets/icon.svg", resources)
         with (app / "Contents/Info.plist").open("wb") as info:
-            plistlib.dump({"CFBundleName": "Humble Redeemer Demo" if args.demo_app else "Humble Redeemer", "CFBundleDisplayName": "Humble Redeemer Demo" if args.demo_app else "Humble Redeemer", "CFBundleExecutable": "humble-redeemer", "CFBundleIdentifier": "io.github.brk275.humble-redeemer.demo" if args.demo_app else "io.github.brk275.humble-redeemer", "CFBundleVersion": version, "CFBundleShortVersionString": version, "CFBundlePackageType": "APPL", "NSHighResolutionCapable": True, "LSMinimumSystemVersion": "12.0", "NSHumanReadableCopyright": "Copyright 2026 brk275. Unofficial utility."}, info)
-        subprocess.run(["codesign", "--force", "--sign", "-", str(app / "Contents/MacOS/hrctl")], check=True)
-        subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
+            plistlib.dump({"CFBundleName": "Humble Redeemer", "CFBundleDisplayName": "Humble Redeemer", "CFBundleExecutable": "humble-redeemer", "CFBundleIdentifier": "io.github.brk275.humble-redeemer", "CFBundleVersion": version, "CFBundleShortVersionString": version, "CFBundlePackageType": "APPL", "NSHighResolutionCapable": True, "LSMinimumSystemVersion": "12.0", "NSHumanReadableCopyright": "Copyright 2026 brk275. Unofficial utility."}, info)
+        # Local repeat builds can use the same signing identity and worker identifier.
+        # Never choose a developer's certificate implicitly or include it in CI.
+        signer = os.environ.get("HR_MAC_SIGN_IDENTITY") or "-"
+        worker = app / "Contents/MacOS/hrctl"
+        if original:
+            shutil.copy2(original, worker)
+        else:
+            subprocess.run(["codesign", "--force", "--sign", signer, "--identifier",
+                            "io.github.brk275.humble-redeemer.hrctl", str(worker)], check=True)
+        subprocess.run(["codesign", "--force", "--sign", signer, str(app)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
+        if original and hashlib.sha256(worker.read_bytes()).digest() != original_hash:
+            raise SystemExit("GUI-only build changed the approved worker")
         if not args.skip_installers:
             dmg = output / f"Humble-Redeemer-{version}-macOS-{arch}-unsigned.dmg"
             staging = output / "dmg-staging"

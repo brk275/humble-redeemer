@@ -26,6 +26,7 @@ pub struct ManualView {
     events: std::sync::mpsc::Receiver<Value>,
     token: String,
     last_check: std::time::Instant,
+    restore_pending: bool,
     fixture: bool,
 }
 impl ManualView {
@@ -101,6 +102,7 @@ impl ManualView {
             anyhow!("The embedded PlayStation page could not open. Use Open in normal browser.")
         })?;
         validate_cookies(&cookies)?;
+        let restore_pending = request.offer_id.is_empty() && !cookies.is_empty() && !fixture;
         for c in cookies {
             if c["expiry"]
                 .as_i64()
@@ -140,14 +142,27 @@ impl ManualView {
             events,
             token,
             last_check: std::time::Instant::now(),
+            restore_pending,
             fixture,
         })
+    }
+    pub fn park(&mut self) -> Result<()> {
+        let view = self
+            .view
+            .as_ref()
+            .ok_or_else(|| anyhow!("Browser closed"))?;
+        view.set_visible(false)?;
+        // Unload the document, retaining the isolated WebKit session in memory.
+        view.load_url("about:blank")?;
+        Ok(())
     }
     pub fn navigate(&mut self, request: OpenRequest) -> Result<()> {
         self.view
             .as_ref()
             .ok_or_else(|| anyhow!("Browser closed"))?
             .load_url(&request.url)?;
+        while self.events.try_recv().is_ok() {}
+        self.restore_pending = request.offer_id.is_empty() && !self.fixture;
         self.request = request;
         self.loaded.store(false, Ordering::Relaxed);
         Ok(())
@@ -164,11 +179,31 @@ impl ManualView {
         Ok(())
     }
     pub fn poll(&mut self, catalog: bool, active: bool) -> Option<Value> {
-        if (catalog || active) && self.last_check.elapsed() > std::time::Duration::from_secs(2) {
-            let _ = self.bridge(if catalog { "catalog" } else { "inspect" }, "");
+        let account = self.request.offer_id.is_empty() && !catalog;
+        if (catalog || active || account)
+            && self.last_check.elapsed() > std::time::Duration::from_secs(2)
+        {
+            let _ = self.bridge(
+                if catalog {
+                    "catalog"
+                } else if account {
+                    "account"
+                } else {
+                    "inspect"
+                },
+                "",
+            );
             self.last_check = std::time::Instant::now();
         }
-        self.events.try_iter().last()
+        let event = self.events.try_iter().last()?;
+        if account && event["account_ready"] == true {
+            self.restore_pending = false;
+        } else if account && self.restore_pending && event["sign_in_visible"] == true {
+            // Consume before navigation so a redirect back cannot loop.
+            self.restore_pending = false;
+            let _ = self.bridge("restore", "");
+        }
+        Some(event)
     }
     pub fn cookies(&self) -> Result<Vec<Value>> {
         let cookies=self.view.as_ref().ok_or_else(||anyhow!("Browser closed"))?.cookies()?.into_iter().filter(|c|c.domain().is_some_and(|d|humble_redeemer_core::psn::sony_host(d.trim_start_matches('.')))).map(|c|json!({"name":c.name(),"value":c.value(),"domain":c.domain(),"path":c.path().unwrap_or("/"),"secure":c.secure().unwrap_or(true),"httpOnly":c.http_only().unwrap_or(true),"expiry":c.expires_datetime().map(|d|d.unix_timestamp())})).collect();

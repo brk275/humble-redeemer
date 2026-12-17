@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod design;
 mod login;
 mod psn_ui;
 mod psn_view;
@@ -12,8 +13,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ACCENT: Color32 = Color32::from_rgb(82, 218, 185);
-const MUTED: Color32 = Color32::from_rgb(155, 170, 191);
+const ACCENT: Color32 = Color32::from_rgb(255, 139, 98);
+const MUTED: Color32 = Color32::from_rgb(168, 168, 182);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Psn,
@@ -225,7 +226,19 @@ impl App {
                     self.snapshot = None;
                 }
                 Ok(value) => match serde_json::from_value::<Snapshot>(value) {
-                    Ok(snapshot) => {
+                    Ok(mut snapshot) => {
+                        snapshot.psn.reconcile_history();
+                        // Older workers retain the last command error after the page closes.
+                        if snapshot.message
+                            == "Finish or close the current PlayStation page before opening another item"
+                        {
+                            snapshot.message = if snapshot.psn.open_request.is_some() {
+                                "PlayStation page open."
+                            } else {
+                                "PlayStation page closed."
+                            }
+                            .into();
+                        }
                         if let Some(review) = &mut self.review
                             && let Some(current) =
                                 snapshot.batches.iter().find(|b| b.id == review.id)
@@ -238,6 +251,13 @@ impl App {
                                 .rev()
                                 .find(|b| b.state == "review")
                                 .cloned();
+                        }
+                        if self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.psn.config.region != snapshot.psn.config.region)
+                        {
+                            self.psn.clear_session();
                         }
                         self.snapshot = Some(snapshot);
                     }
@@ -262,7 +282,7 @@ impl App {
         self.dispatch(
             Command::Snapshot,
             if self.snapshot.is_none() {
-                "Starting worker… respond to any system keychain prompt"
+                "Opening your private library…"
             } else {
                 "Refreshing…"
             },
@@ -279,100 +299,34 @@ impl App {
         )
     }
     fn render(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("header")
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(22, 28, 38))
-                    .inner_margin(18.),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("HR").size(24.).strong().color(ACCENT));
-                    ui.add_space(12.);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Humble Redeemer").size(21.).strong());
-                        ui.label(
-                            RichText::new("Your keys. Your computer. Your control.")
-                                .small()
-                                .color(MUTED),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(if self.demo {
-                                "DEMO · synthetic data"
-                            } else {
-                                "LOCAL · private by design"
-                            })
-                            .color(ACCENT),
-                        );
+        design::sidebar(ctx, &mut self.page);
+        let message = self.snapshot.as_ref().map_or("", |s| s.message.as_str());
+        if self.rx.is_some()
+            || (!self.demo
+                && !message.is_empty()
+                && !matches!(
+                    message,
+                    "PlayStation page closed."
+                        | "PlayStation page open."
+                        | "Connect your accounts to begin. Passwords stay on the providers’ own pages."
+                        | "Connect your accounts to begin. Passwords stay on the providers' own pages."
+                ))
+        {
+            egui::TopBottomPanel::bottom("status")
+                .frame(egui::Frame::new().fill(design::BASE).inner_margin(10.))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if self.rx.is_some() {
+                            ui.spinner();
+                            ui.label(&self.busy);
+                        } else {
+                            ui.label(RichText::new(message).small().color(MUTED));
+                        }
                     });
                 });
-            });
-        egui::SidePanel::left("navigation")
-            .exact_width(190.)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(20, 25, 34))
-                    .inner_margin(18.),
-            )
-            .show(ctx, |ui| {
-                ui.add_space(15.);
-                ui.label(RichText::new("WORKSPACE").small().color(MUTED));
-                ui.add_space(12.);
-                for page in [
-                    Page::Overview,
-                    Page::Library,
-                    Page::Choice,
-                    Page::Psn,
-                    Page::Review,
-                    Page::Queue,
-                    Page::Results,
-                    Page::Settings,
-                ] {
-                    if ui
-                        .add_sized(
-                            [150., 35.],
-                            egui::Button::new(page.name()).selected(self.page == page),
-                        )
-                        .clicked()
-                    {
-                        self.page = page;
-                    }
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new(format!("v{} · unofficial", env!("CARGO_PKG_VERSION")))
-                            .small()
-                            .color(MUTED),
-                    );
-                    ui.label(RichText::new("No telemetry").small().color(MUTED));
-                });
-            });
-        egui::TopBottomPanel::bottom("status")
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(22, 28, 38))
-                    .inner_margin(12.),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if self.rx.is_some() {
-                        ui.spinner();
-                        ui.label(&self.busy);
-                    } else if let Some(snapshot) = &self.snapshot {
-                        ui.label(RichText::new(&snapshot.message).small().color(MUTED));
-                    } else {
-                        ui.label("Starting private worker…");
-                    }
-                });
-            });
+        }
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(14, 19, 27))
-                    .inner_margin(28.),
-            )
+            .frame(egui::Frame::new().fill(design::BASE).inner_margin(28.))
             .show(ctx, |ui| {
                 if !self.error.is_empty() {
                     egui::Frame::new()
@@ -389,8 +343,23 @@ impl App {
                         });
                     ui.add_space(12.);
                 }
-                ui.heading(RichText::new(self.page.name()).size(29.));
-                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    ui.heading(design::title(self.page.name(), 27.));
+                    if self.login.is_none() && matches!(self.page, Page::Overview | Page::Library) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    self.rx.is_none() && self.snapshot.is_some(),
+                                    egui::Button::new("Sync library"),
+                                )
+                                .clicked()
+                            {
+                                self.dispatch(Command::Sync, "Updating library…");
+                            }
+                        });
+                    }
+                });
+                ui.add_space(14.);
                 if self.login.is_some() {
                     self.login_panel(ui);
                     return;
@@ -436,189 +405,230 @@ impl App {
         }
     }
     fn overview(&mut self, ui: &mut egui::Ui) {
-        let next = match &self.snapshot {
-            None => "Loading your private library…",
-            Some(s)
-                if s.batches
-                    .iter()
-                    .any(|b| matches!(b.state.as_str(), "running" | "cooldown")) =>
-            {
-                "A batch is in progress. Open Active queue to follow it or pause."
-            }
-            Some(s) if !s.humble.connected => {
-                "Connect Humble below to load your games. PlayStation works independently."
-            }
-            Some(s) if !s.steam.connected => "Connect Steam to check which games you already own.",
-            Some(s) if s.games.is_empty() => {
-                "Both accounts are connected. Synchronize your library to get started."
-            }
-            Some(_) => "Synchronize for recent changes, then choose games to review.",
+        let Some(s) = &self.snapshot else {
+            ui.spinner();
+            ui.label("Opening library…");
+            return;
         };
-        ui.label(RichText::new(next).color(ACCENT));
-        if ui.link("Browse PlayStation offers").clicked() {
-            self.page = Page::Psn;
+        let ready = s.games.iter().filter(|g| g.outcome.eligible()).count();
+        let redeemed = s
+            .games
+            .iter()
+            .filter(|g| g.outcome == Outcome::Redeemed)
+            .count();
+        let attention = s
+            .games
+            .iter()
+            .filter(|g| {
+                matches!(
+                    g.outcome,
+                    Outcome::UnknownOutcome
+                        | Outcome::Expired
+                        | Outcome::Exhausted
+                        | Outcome::UsedElsewhere
+                        | Outcome::PermanentFailure
+                )
+            })
+            .count();
+        let total = s.games.len();
+        let running = s
+            .batches
+            .iter()
+            .any(|b| matches!(b.state.as_str(), "running" | "cooldown"));
+        let (headline, detail, action) = if running {
+            (
+                "Redemption in progress".into(),
+                "Follow the current batch or pause it safely.",
+                "View queue",
+            )
+        } else if total == 0 {
+            (
+                "Set up your library".into(),
+                "Connect Humble and Steam below, then sync your games.",
+                "View settings",
+            )
+        } else if ready == 0 {
+            (
+                "Library up to date".into(),
+                "No keys are waiting for review.",
+                "Browse library",
+            )
+        } else {
+            (
+                format!(
+                    "{ready} {} to review",
+                    if ready == 1 { "key" } else { "keys" }
+                ),
+                "Check eligible games before activating them on Steam.",
+                "Review keys",
+            )
+        };
+        if design::hero(ui, &headline, detail, action) {
+            self.page = if running {
+                Page::Queue
+            } else if total == 0 {
+                Page::Settings
+            } else {
+                self.search.clear();
+                self.only_eligible = ready > 0;
+                self.only_claimed_choice = false;
+                Page::Library
+            };
         }
-        ui.add_space(22.);
-        if let Some(snapshot) = &self.snapshot {
-            let total = snapshot.games.len();
-            let ready = snapshot
-                .games
-                .iter()
-                .filter(|g| g.outcome.eligible())
-                .count();
-            let redeemed = snapshot
-                .games
-                .iter()
-                .filter(|g| g.outcome == Outcome::Redeemed)
-                .count();
-            let attention = snapshot
-                .games
-                .iter()
-                .filter(|g| {
-                    matches!(
-                        g.outcome,
-                        Outcome::UnknownOutcome
-                            | Outcome::Expired
-                            | Outcome::Exhausted
-                            | Outcome::UsedElsewhere
-                            | Outcome::PermanentFailure
-                    )
-                })
-                .count();
-            ui.columns(4, |columns| {
-                for (column, (label, count)) in columns.iter_mut().zip([
-                    ("Library items", total),
-                    ("Ready to review", ready),
-                    ("Redeemed", redeemed),
-                    ("Need attention", attention),
-                ]) {
-                    card(column, |ui| {
-                        ui.label(
-                            RichText::new(count.to_string())
-                                .size(34.)
-                                .strong()
-                                .color(ACCENT),
-                        );
-                        ui.label(RichText::new(label).color(MUTED));
-                    });
-                }
-            });
-        }
-        if let Some(deadline) = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.steam_retry_at)
-            .filter(|t| *t > now())
-        {
-            ui.add_space(12.);
-            ui.label(
-                RichText::new(format!(
-                    "Steam cooldown: {} minutes remaining. New batches honor this same deadline.",
-                    ((deadline - now()).max(0) + 59) / 60
-                ))
-                .color(Color32::from_rgb(242, 193, 114)),
+        if let Some(t) = s.steam_retry_at.filter(|t| *t > now()) {
+            ui.colored_label(
+                ACCENT,
+                format!("Steam cooldown · {} min remaining", (t - now() + 59) / 60),
             );
         }
-        ui.add_space(24.);
-        ui.label(RichText::new("ACCOUNT CONNECTIONS").small().color(MUTED));
-        ui.add_space(10.);
-        for provider in [Provider::Humble, Provider::Steam] {
-            let connection = self
-                .snapshot
-                .as_ref()
-                .map(|s| {
-                    if provider == Provider::Humble {
-                        s.humble.clone()
-                    } else {
-                        s.steam.clone()
-                    }
-                })
-                .unwrap_or_default();
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(if provider == Provider::Humble {
-                                "Humble Bundle"
-                            } else {
-                                "Steam"
-                            })
-                            .size(18.)
-                            .strong(),
-                        );
-                        ui.label(
-                            RichText::new(if connection.message.is_empty() {
-                                "Sign in directly on the official website."
-                            } else {
-                                &connection.message
-                            })
-                            .color(MUTED),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if connection.connected {
-                            ui.label(RichText::new("Connected").color(ACCENT));
-                        } else if ui
-                            .add_enabled(
-                                self.rx.is_none(),
-                                egui::Button::new(if connection.signing_in {
-                                    "Reconnect"
-                                } else {
-                                    "Connect account"
-                                }),
-                            )
-                            .clicked()
-                        {
-                            self.dismissed_logins.remove(&provider);
-                            self.login_requested = Some(provider);
-                            self.dispatch(
-                                Command::Connect {
-                                    provider,
-                                    browser: None,
-                                },
-                                "Opening in-app sign-in…",
-                            );
-                        }
-                    });
+        ui.add_space(12.);
+        ui.columns(3, |cols| {
+            for (i, (label, n, color)) in [
+                ("Library items", total, design::INK),
+                ("Redeemed", redeemed, design::GREEN),
+                (
+                    "Need attention",
+                    attention,
+                    Color32::from_rgb(247, 188, 118),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ui = &mut cols[i];
+                let (rect, count) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 65.),
+                    egui::Sense::hover(),
+                );
+                count.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{label} {n}"))
                 });
-            });
-            ui.add_space(10.);
-        }
-        ui.add_space(16.);
-        ui.horizontal(|ui| {
-            if primary(ui, "Synchronize library", self.rx.is_none()) {
-                self.dispatch(Command::Sync, "Synchronizing your library…");
-            }
-            if ui.button("Choose games to redeem").clicked() {
-                self.page = Page::Library;
+                if i > 0 {
+                    ui.painter().vline(
+                        rect.left(),
+                        rect.top() + 8. ..=rect.bottom() - 8.,
+                        egui::Stroke::new(1_f32, design::LINE),
+                    );
+                }
+                let x = rect.left() + 20.;
+                ui.painter().text(
+                    egui::pos2(x, rect.top() + 38.),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    egui::FontId::proportional(13.),
+                    MUTED,
+                );
+                ui.painter().text(
+                    egui::pos2(x, rect.top() + 4.),
+                    egui::Align2::LEFT_TOP,
+                    n.to_string(),
+                    egui::FontId::new(24., egui::FontFamily::Name("display".into())),
+                    color,
+                );
             }
         });
-        ui.add_space(24.);
+        let accounts = [
+            (Provider::Humble, s.humble.clone()),
+            (Provider::Steam, s.steam.clone()),
+        ];
+        let psn_region = s.psn.config.region.clone();
+        design::section(ui, "Accounts");
         card(ui, |ui| {
-            ui.label(RichText::new("Every outcome has a reason.").strong());
-            ui.label(RichText::new("Owned, previously activated, expired and temporarily exhausted keys are recorded separately. Uncertain requests pause for review instead of being blindly retried.").color(MUTED));
+            for (provider, c) in accounts {
+                let name = if provider == Provider::Humble {
+                    "Humble Bundle"
+                } else {
+                    "Steam"
+                };
+                let detail = if c.message.contains("HTTP 404") {
+                    "Verification unavailable (404). Saved session kept."
+                } else if c.connected {
+                    if provider == Provider::Humble {
+                        "Library and Choice"
+                    } else {
+                        "Ownership and key activation"
+                    }
+                } else if c.message.is_empty() {
+                    "Sign in to connect your account"
+                } else if c.message.contains("requires sign-in again") {
+                    "Session expired. Sign in again."
+                } else {
+                    &c.message
+                };
+                if design::account(
+                    ui,
+                    name,
+                    detail,
+                    if c.signing_in { "Reconnect" } else { "Sign in" },
+                    c.connected,
+                    self.rx.is_none(),
+                ) {
+                    self.dismissed_logins.remove(&provider);
+                    self.login_requested = Some(provider);
+                    self.dispatch(
+                        Command::Connect {
+                            provider,
+                            browser: None,
+                        },
+                        "Opening sign-in…",
+                    );
+                }
+                ui.separator();
+            }
+            if !self.demo {
+                let ready = self.psn.account_ready;
+                if design::account(
+                    ui,
+                    "PlayStation",
+                    if psn_region.is_empty() {
+                        "Choose a store region"
+                    } else if ready {
+                        "Store profile detected"
+                    } else {
+                        "Connect to check your saved session"
+                    },
+                    if psn_region.is_empty() {
+                        "Set region"
+                    } else {
+                        "Connect"
+                    },
+                    ready,
+                    self.rx.is_none() && self.psn.request.is_none(),
+                ) {
+                    self.connect_psn();
+                }
+            }
+        });
+        ui.add_space(10.);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Browse PlayStation offers").clicked() {
+                self.page = Page::Psn;
+            }
+            if ui.button("View results").clicked() {
+                self.page = Page::Results;
+                self.only_eligible = false;
+                self.only_claimed_choice = false;
+                self.search.clear();
+            }
         });
     }
     fn library(&mut self, ui: &mut egui::Ui, results: bool) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("Search titles or source…")
                     .id(egui::Id::new("library-search"))
-                    .desired_width(300.),
+                    .desired_width(272.)
+                    .margin(egui::Margin::symmetric(10, 7)),
             );
             ui.checkbox(&mut self.only_eligible, "Eligible only");
+            ui.checkbox(&mut self.only_claimed_choice, "Claimed Choice keys")
+                .on_hover_text("Claimed on Humble. Steam activation is separate.");
             if results && ui.button("Export redacted report").clicked() {
                 self.export_dialog(false);
             }
         });
-        ui.checkbox(
-            &mut self.only_claimed_choice,
-            "Claimed Humble Choice keys only",
-        );
-        if !results {
-            ui.label(RichText::new("Claimed on Humble means a key is in your Humble library. Ready and Unrevealed still need a reviewed Steam activation batch.").small().color(MUTED));
-        }
+
         ui.add_space(12.);
         let games = self
             .snapshot
@@ -639,8 +649,8 @@ impl App {
             })
             .unwrap_or_default();
         if !results {
-            ui.horizontal(|ui| {
-                if ui.button("Select all eligible shown").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Select eligible").clicked() {
                     for game in &games {
                         if game.outcome.eligible() {
                             self.selected.insert(game.id.clone());
@@ -664,6 +674,12 @@ impl App {
                 "Allow this batch to reveal unrevealed keys (removes gift-link availability)",
             );
         }
+        ui.add_space(4.);
+        ui.label(
+            RichText::new(format!("{} matching titles", games.len()))
+                .small()
+                .color(MUTED),
+        );
         ui.separator();
         if games.is_empty() {
             ui.add_space(30.);
@@ -676,7 +692,9 @@ impl App {
                 for index in range {
                     let game = &games[index];
                     ui.push_id(&game.id, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.;
                         ui.horizontal(|ui| {
+                            ui.set_min_height(50.);
                             if !results {
                                 let mut checked = self.selected.contains(&game.id);
                                 if ui
@@ -695,12 +713,22 @@ impl App {
                                 }
                             }
                             ui.allocate_ui_with_layout(
-                                Vec2::new((ui.available_width() - 290.).max(240.), 50.),
+                                Vec2::new((ui.available_width() - 297.).max(180.), 40.),
                                 egui::Layout::top_down(egui::Align::LEFT),
                                 |ui| {
-                                    ui.label(RichText::new(&game.title).strong());
-                                    ui.label(RichText::new(&game.source).small().color(MUTED))
-                                        .on_hover_text(&game.reason);
+                                    ui.set_min_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(design::title(&game.title, 14.))
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(&game.title);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&game.source).small().color(MUTED),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&game.reason);
                                 },
                             );
                             ui.label(
@@ -708,19 +736,26 @@ impl App {
                                     .color(outcome_color(game.outcome)),
                             )
                             .on_hover_text(&game.reason);
-                            if game.has_key
-                                && ui
-                                    .small_button("Show key")
-                                    .on_hover_text("Reveal this stored key locally for 20 seconds")
-                                    .clicked()
-                            {
-                                self.dispatch(
-                                    Command::RevealKey {
-                                        game_id: game.id.clone(),
-                                    },
-                                    "Unlocking key locally…",
-                                );
-                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if game.has_key
+                                        && ui
+                                            .button("Show key")
+                                            .on_hover_text(
+                                                "Reveal this stored key locally for 20 seconds",
+                                            )
+                                            .clicked()
+                                    {
+                                        self.dispatch(
+                                            Command::RevealKey {
+                                                game_id: game.id.clone(),
+                                            },
+                                            "Unlocking key locally…",
+                                        );
+                                    }
+                                },
+                            );
                         });
                         ui.separator();
                     });
@@ -928,7 +963,7 @@ impl App {
         }
     }
     fn queue(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Approved work continues when this window closes. Use Pause or Quit and pause to stop it safely.").color(MUTED));
+        ui.label(RichText::new("Approved batches continue in the background.").color(MUTED));
         ui.add_space(16.);
         let batches = self
             .snapshot
@@ -1020,15 +1055,15 @@ impl App {
         });
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("PRIVATE STORAGE").small().color(MUTED));
+        ui.label(design::title("Private storage", 18.));
         ui.add_space(10.);
         card(ui, |ui| {
             let persistent = self.snapshot.as_ref().is_some_and(|s| s.persistent_vault);
-            ui.label(RichText::new(if self.demo{"Demo storage is separate from your real accounts."}else if persistent{"System keyring available. Sessions and keys are encrypted at rest."}else{"Session-only vault. Unlock your system keyring before reconnecting for persistent storage."}).strong());
+            ui.label(RichText::new(if persistent{"System keyring available. Sessions and keys are encrypted at rest."}else{"Session-only vault. Unlock your system keyring before reconnecting for persistent storage."}).strong());
             ui.label(RichText::new("No telemetry. Account passwords stay on official websites. Product keys and cookies never appear in assistant tool responses.").color(MUTED));
         });
         ui.add_space(20.);
-        ui.label(RichText::new("BROWSER SIGN-IN").small().color(MUTED));
+        ui.label(design::title("Browser sign-in", 18.));
         egui::ComboBox::from_label("Browser")
             .selected_text(self.browser.map(|b| b.name()).unwrap_or("Automatic"))
             .show_ui(ui, |ui| {
@@ -1050,11 +1085,7 @@ impl App {
             }
         });
         ui.add_space(20.);
-        ui.label(
-            RichText::new("LOCAL HISTORY AND REPORTS")
-                .small()
-                .color(MUTED),
-        );
+        ui.label(design::title("History and reports", 18.));
         if ui.button("Import legacy CSV history…").clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("CSV history", &["csv"])
@@ -1127,6 +1158,8 @@ impl App {
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Dispose the child view while its native parent still exists.
+        let detected_profile = self.psn.detected_profile();
+        self.psn.clear_session();
         self.login = None;
         if self
             .snapshot
@@ -1143,6 +1176,8 @@ impl eframe::App for App {
             );
         }
         if let Some(view) = self.psn.view.take()
+            && !self.psn.catalog
+            && (!view.request.offer_id.is_empty() || detected_profile)
             && let Ok(cookies) = view.cookies()
         {
             let _ = ipc::blocking_request(
@@ -1232,7 +1267,16 @@ impl eframe::App for App {
         {
             self.psn.request = Some(request.clone());
             self.page = Page::Psn;
-            match psn_view::ManualView::new(frame, request, cookies, self.demo, self.demo) {
+            let region = self
+                .snapshot
+                .as_ref()
+                .map(|s| s.psn.config.region.as_str())
+                .unwrap_or_default();
+            let opened = match self.psn.resume_view(region, &request) {
+                Some(view) => Ok(view),
+                None => psn_view::ManualView::new(frame, request, cookies, self.demo, self.demo),
+            };
+            match opened {
                 Ok(view) => {
                     self.psn.view = Some(view);
                     self.psn.browser_error.clear();
@@ -1425,20 +1469,24 @@ fn remaining_review_command(batch: &Batch, snapshot: &Snapshot) -> Result<Comman
 }
 fn card<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
-        .fill(Color32::from_rgb(25, 32, 43))
+        .fill(design::PANEL)
+        .stroke(egui::Stroke::new(1_f32, design::LINE))
         .corner_radius(10.)
         .inner_margin(16.)
-        .show(ui, body)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            body(ui)
+        })
         .inner
 }
 fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
     ui.add_enabled(
         enabled,
-        egui::Button::new(
-            RichText::new(text)
-                .strong()
-                .color(Color32::from_rgb(8, 35, 29)),
-        )
+        egui::Button::new(design::title(text, 14.).color(if enabled {
+            design::BASE
+        } else {
+            design::INK
+        }))
         .fill(ACCENT)
         .min_size(Vec2::new(140., 32.)),
     )
@@ -1446,7 +1494,7 @@ fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
 }
 fn outcome_color(outcome: Outcome) -> Color32 {
     match outcome {
-        Outcome::Redeemed | Outcome::Ready => ACCENT,
+        Outcome::Redeemed | Outcome::Ready => design::GREEN,
         Outcome::Expired | Outcome::UsedElsewhere | Outcome::PermanentFailure => {
             Color32::from_rgb(246, 143, 153)
         }
@@ -1489,7 +1537,20 @@ fn main() -> eframe::Result {
     let login_fixture = args.iter().any(|a| a == "--login-demo");
     let psn_claim_fixture = args.iter().any(|a| a == "--psn-claims-demo");
     let psn_fixture = psn_claim_fixture || args.iter().any(|a| a == "--psn-demo");
-    let demo = smoke || login_fixture || psn_fixture || args.iter().any(|a| a == "--demo");
+    // Legacy test launchers must never fall through to a live profile.
+    if !smoke && (login_fixture || psn_fixture || args.iter().any(|a| a == "--demo")) {
+        eprintln!("The standalone test profile has been retired.");
+        return Ok(());
+    }
+    let demo = smoke;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1200., 820.])
+        .with_min_inner_size([900., 650.]);
+    if smoke {
+        viewport = viewport
+            .with_active(false)
+            .with_position(egui::pos2(-10000., -10000.));
+    }
     #[cfg(target_os = "linux")]
     gtk::gdk::set_allowed_backends("x11");
     #[cfg(target_os = "linux")]
@@ -1503,19 +1564,13 @@ fn main() -> eframe::Result {
         unsafe { (*(error.cast::<x11_dl::xlib::XErrorEvent>())).error_code == 170 }
     }));
     eframe::run_native(
-        if login_fixture {
-            "Humble Redeemer — Demo sign-in"
-        } else {
-            "Humble Redeemer"
-        },
+        "Humble Redeemer",
         eframe::NativeOptions {
             // Direct3D also supports the software adapter on remote desktops
             // whose system OpenGL implementation is limited to version 1.1.
             #[cfg(windows)]
             renderer: eframe::Renderer::Wgpu,
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1200., 820.])
-                .with_min_inner_size([900., 650.]),
+            viewport,
             #[cfg(target_os = "linux")]
             event_loop_builder: Some(Box::new(|builder| {
                 use winit::platform::x11::EventLoopBuilderExtX11;
@@ -1524,14 +1579,7 @@ fn main() -> eframe::Result {
             ..Default::default()
         },
         Box::new(move |cc| {
-            let mut style = (*cc.egui_ctx.style()).clone();
-            style.visuals = egui::Visuals::dark();
-            style.visuals.selection.bg_fill = Color32::from_rgb(36, 102, 90);
-            style.spacing.item_spacing = Vec2::new(10., 8.);
-            style
-                .text_styles
-                .insert(egui::TextStyle::Body, egui::FontId::proportional(15.));
-            cc.egui_ctx.set_style(style);
+            design::setup(&cc.egui_ctx);
             let mut app = App::new(demo, smoke);
             if psn_fixture {
                 app.psn.fixture = true;
@@ -1582,6 +1630,7 @@ mod tests {
         app.snapshot = Some(snapshot);
         app.review = Some(batch);
         let ctx = egui::Context::default();
+        design::setup(&ctx);
         fn append_text(shape: &egui::epaint::Shape, text: &mut String) {
             match shape {
                 egui::epaint::Shape::Text(t) => text.push_str(&t.galley.job.text),
@@ -1667,6 +1716,7 @@ mod tests {
     #[test]
     fn every_screen_renders_without_network_or_credentials() {
         let ctx = egui::Context::default();
+        design::setup(&ctx);
         let mut app = App::new(true, false);
         let directory = tempfile::tempdir().unwrap();
         let engine = humble_redeemer_core::engine::Engine::new(
@@ -1686,8 +1736,17 @@ mod tests {
             Page::Settings,
         ] {
             app.page = page;
-            let output = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
-            assert!(!output.shapes.is_empty());
+            for width in [900., 1200.] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 650.),
+                    )),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| app.render(ctx));
+                assert!(!output.shapes.is_empty());
+            }
         }
     }
 }
